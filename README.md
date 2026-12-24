@@ -1,0 +1,122 @@
+# hemo
+
+**Harness agéntico nativo, mínimo y rápido, escrito íntegramente en [Blood](https://github.com/anomalyco/blood).**
+
+`hemo` es un loop de agente con herramientas (read / write / edit / bash), streaming de tokens,
+permisos y una TUI de pantalla completa — todo en un único binario nativo (~2.6 MB, sin runtime, sin GC)
+inspirado en el modelo de durabilidad y extensiones de [Pi Durable](https://earendil.com/posts/pi-durable/).
+
+```
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ hemo · deepseek-v4.1-flash · 5c86c780 ·  ⠋  ask  1204 tok                    │
+│                                                                              │
+│ ┃ Lee workspace.blood y dime los miembros                                     │
+│                                                                              │
+│ Miembros: pkg/*, app/* — toolchain 0.0.22                                    │
+│                                                                              │
+│ ✓ bash · {"command": "ls pkg"} · 6ms                                         │
+│                                                                              │
+│ ──────────────────────────────────────────────────────────────────────────── │
+│ › escribe un mensaje…▏                                                       │
+│   Enter enviar  Alt+Enter línea  Ctrl+P comandos  PgUp/PgDn scroll  Esc abortar│
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+## Instalación
+
+Linux x86-64 (v3) o macOS 15+ arm64, con Clang 16+ (`xcode-select --install` en macOS):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/HendryAvila/hemo/main/install.sh | sh
+```
+
+El script instala el toolchain de Blood 0.0.22 (verificado por SHA-256) en
+`~/.local/share/hemo/`, descarga y compila `hemo` con `blood build --release`, y deja el binario en
+`~/.local/bin/hemo`. Variables opcionales: `PREFIX`, `BLOOD_BIN`, `HEMO_REF`.
+
+Desde el código:
+
+```sh
+git clone https://github.com/HendryAvila/hemo && cd hemo
+# requiere blood 0.0.22 en el PATH (https://github.com/anomalyco/blood/releases)
+blood test                                  # 21 tests, sin red
+blood build --release hemo.cli.main -o target/hemo
+```
+
+## Uso
+
+```sh
+export OPENCODE_GO_API_KEY=sk-...           # OpenCode Go (OpenAI-compatible)
+hemo                                        # TUI de pantalla completa
+hemo tui --autonomous                       # TUI con todo aprobado (control total)
+hemo tui --read-only                        # TUI solo lectura
+hemo tui --model deepseek-v4.1-flash --max-turns 24
+HEMO_THEME=light hemo                       # tema claro
+
+hemo run -p "Lee workspace.blood y resume los miembros" --read-only
+hemo run -p "Crea hola.txt con 'hola' y léelo" --autonomous
+hemo run -p "..." --format jsonl            # eventos: text_delta, tool_start, tool_result, done…
+```
+
+Para un modelo local (Ollama, vLLM) usa `--base-url http://127.0.0.1:11434/v1` (no requiere API key).
+
+### TUI
+
+| Tecla | Acción |
+|---|---|
+| `Enter` | enviar (o encolar `steer` si el agente está ocupado) |
+| `Alt+Enter` / `Shift+Enter` | nueva línea en el compositor |
+| `Ctrl+P` | paleta: `/new` `/read-only` `/ask` `/autonomous` `/help` `/quit` |
+| `Ctrl+O` | expandir/colapsar el último bloque de razonamiento o tool |
+| `PgUp` / `PgDn` | mover la conversación (el seguimiento del final se reactiva al volver abajo) |
+| `Esc` | cerrar overlay → abortar el turno → limpiar la entrada |
+| `Ctrl+C` | salir en reposo · abortar si hay un turno en curso |
+
+### Permisos
+
+| Modo | read / glob / grep | write / edit / bash |
+|---|---|---|
+| `ask` (defecto) | automático | pregunta (modal en TUI, stdin en `run -p`) |
+| `read-only` | automático | denegado |
+| `autonomous` | automático | aprobado sin preguntar |
+
+## Arquitectura
+
+```
+app/cli       hemo        entrypoint, flags, worker del agente, rpc futuro
+pkg/tui       hemo.tui    TUI: estado/Msg, VList virtualizada, overlays, teclado (sans-I/O, testeable headless)
+pkg/core      hemo.core   loop agéntico como máquina de estados sans-I/O (caps: []): Session, LoopState,
+                          StepAction, PermissionPolicy, ToolRegistry, ReplayPolicy, steer/abort
+pkg/provider  hemo.provider  OpenAI-compatible /chat/completions con SSE streaming (pull-based ChatStream)
+pkg/stdtools  hemo.stdtools  tools nativas: read, write, edit, bash (replay policy explícita)
+```
+
+- **Sans-I/O en el núcleo**: `hemo.core` no hace I/O ni guarda closures; devuelve acciones
+  (`CallModel`, `RequestApproval`, `RunTool`, `Done`, `Failed`) y el host las ejecuta. Todo el loop se
+  testea en memoria.
+- **Streaming de bajo overhead**: parser SSE incremental, deltas de texto/razonamiento coalescidos
+  (~12 ms) antes de tocar la UI, render diferencial de `pkg/tui` y `VList` por alturas.
+- **Durabilidad (base para la Fase 3)**: cada tool declara `Safe` o `UnsafeOnce`; el loop ya registra
+  checkpoints lógicos de turno y soporta `steer` y `abort`.
+- **Seguridad**: `caps` de Blood por paquete (`hemo.core` sin capacidades), subproceso `bash` con
+  entorno limpio (PATH/HOME/TERM/LANG), texto de modelo y de tools sanitizado por la TUI.
+- **Plataforma**: Blood 0.0.22 es pre-alpha; `pkg/tls` (TLS 1.3) **no está auditado** — no usar en
+  producción para secretos críticos.
+
+## Estado y hoja de ruta
+
+- [x] Fase 0 — spike de toolchain, TUI y TLS+SSE nativos
+- [x] Fase 1 — `run -p` con streaming real y parser SSE testeado
+- [x] Fase 2 — loop multi-turno, tools, permisos, modos
+- [x] Fase 4a — TUI de pantalla completa (en curso de pulido)
+- [ ] Fase 3 — durabilidad JSONL: sesiones persistentes, `resume` tras crash, `fork`, compaction
+- [ ] Plugins nivel 1 (TOML/Markdown declarativos: secciones, command tools, hooks)
+- [ ] Plugins nivel 2 (cliente MCP stdio)
+- [ ] Extensión del protocolo: tool calls múltiples en paralelo, `glob`/`grep`
+- [ ] Benchmarks reproducibles y `hemo rpc --stdio`
+
+Los documentos de diseño y las revisiones de Gemini Neon están en [`docs/`](docs/).
+
+## Licencia
+
+MIT — ver [LICENSE](LICENSE).

@@ -1,0 +1,441 @@
+namespace hemo.cli
+
+const TUI_EMPTY_MODEL: str = "deepseek-v4.1-flash"
+
+pub struct TuiOpts {
+    pub model: str,
+    pub base_url: str,
+    pub mode: u8,
+    pub max_turns: u32,
+    pub ok: bool,
+}
+
+pub fn parse_tui_opts(args: Vec<str>) -> TuiOpts {
+    let o = TuiOpts {
+        model: DEFAULT_MODEL.clone(),
+        base_url: DEFAULT_BASE_URL.clone(),
+        mode: 0u8,
+        max_turns: DEFAULT_MAX_TURNS,
+        ok: true,
+    }
+    let i: u64 = 1u64
+    let started = args.len() == 0u64
+    let idx = i
+    if !started {
+        idx = 1u64
+    }
+    while idx < args.len() {
+        let a = args.get(idx) ?? ""
+        if a == "--model" {
+            match next_val(args, idx) {
+                .Some(v) => {
+                    o.model = v
+                    idx += 2u64
+                }
+                .None => {
+                    o.ok = false
+                    idx = args.len()
+                }
+            }
+        } else if a == "--base-url" {
+            match next_val(args, idx) {
+                .Some(v) => {
+                    o.base_url = v
+                    idx += 2u64
+                }
+                .None => {
+                    o.ok = false
+                    idx = args.len()
+                }
+            }
+        } else if a == "--max-turns" {
+            match next_val(args, idx) {
+                .Some(v) => {
+                    let parsed = try { std.num.parse_u64(v)? } catch { err => 0 }
+                    if parsed == 0u64 {
+                        o.ok = false
+                    }
+                    o.max_turns = parsed.to_u32()
+                    idx += 2u64
+                }
+                .None => {
+                    o.ok = false
+                    idx = args.len()
+                }
+            }
+        } else if a == "--autonomous" {
+            o.mode = 2u8
+            idx += 1u64
+        } else if a == "--read-only" {
+            o.mode = 1u8
+            idx += 1u64
+        } else {
+            o.ok = false
+            idx = args.len()
+        }
+    }
+    o
+}
+
+fn tui_short_id(id: str) -> str {
+    if id.len() > 8u64 {
+        let n = id.len()
+        return id[n - 8u64..n].clone()
+    }
+    id.clone()
+}
+
+fn tui_reason_code(f: hemo.core.FinishReason) -> u8 {
+    match f {
+        .Stop => 0u8,
+        .Length => 1u8,
+        .ToolCalls => 2u8,
+        .ContentFilter => 3u8,
+        .TurnLimit => 4u8,
+        .Other => 5u8,
+    }
+}
+
+fn tui_emit(ui_ch: std.sync.Channel<hemo.tui.Msg>, waker: terminal.Waker, move m: hemo.tui.Msg) needs { terminal.TermWakeSys } {
+    let _ = std.sync.Channel.send(ui_ch, m)
+    let _ = waker.wake()
+}
+
+/// Non-blocking emit for high-frequency stream deltas (a full queue just drops a flush).
+fn tui_emit_stream(ui_ch: std.sync.Channel<hemo.tui.Msg>, waker: terminal.Waker, move m: hemo.tui.Msg) needs { terminal.TermWakeSys } {
+    let _ = std.sync.Channel.try_send(ui_ch, m)
+    let _ = waker.wake()
+}
+
+fn tui_registry() -> hemo.core.ToolRegistry {
+    let r = hemo.core.ToolRegistry.new()
+    let specs = hemo.stdtools.specs()
+    for k in 0..specs.len() {
+        if specs.get_cloned(k) is .Some(sp) {
+            r.register(sp)
+        }
+    }
+    r
+}
+
+fn tui_new_loop(model: str, mode: hemo.core.PermissionMode, max_turns: u32) -> hemo.core.LoopState needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+    let sid = std.Uuid.v7().text()?
+    let sess = hemo.core.Session.new(sid, "opencode".clone(), model.clone())
+    sess.push_system(DEFAULT_SYSTEM.clone())
+    hemo.core.LoopState.new(sess, max_turns, mode)
+}
+
+fn tui_drain(mut s: hemo.tui.AppState, cmd_ch: std.sync.Channel<hemo.tui.WorkerCmd>, waker: terminal.Waker) needs { terminal.TermWakeSys } {
+    let n = s.outbox.len()
+    if n == 0u64 {
+        return
+    }
+    for i in 0..n {
+        if s.outbox.get_cloned(i) is .Some(cmd) {
+            let _ = std.sync.Channel.send(cmd_ch, move cmd)
+        }
+    }
+    s.outbox = []
+    let _ = waker.wake()
+}
+
+fn tui_stream_turn(
+    mut st: hemo.core.LoopState,
+    registry: hemo.core.ToolRegistry,
+    cmd_ch: std.sync.Channel<hemo.tui.WorkerCmd>,
+    ui_ch: std.sync.Channel<hemo.tui.Msg>,
+    waker: terminal.Waker,
+    base_url: str,
+    key: str,
+    model: str,
+    allow_local: bool,
+) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let tok = cancel.token()
+    let cs = try {
+        hemo.provider.open_stream(
+            base_url.clone(), key.clone(), st.session.id.clone(), model.clone(),
+            st.session.messages.clone(), registry.specs.clone(), allow_local, tok,
+        )?
+    } catch {
+        err => {
+            st.abort()
+            tui_emit(ui_ch, waker, hemo.tui.Msg.WorkerError { message: "no se pudo abrir el stream (red, headers o JSON)".clone() })
+            return 1u8
+        }
+    }
+    defer hemo.provider.ChatStream.close(move cs)
+    let status = cs.status()
+    if status != 200u64 {
+        let body = cs.error_body()
+        st.abort()
+        tui_emit(ui_ch, waker, hemo.tui.Msg.WorkerError { message: "HTTP ${status}: ${clip(body, 240u64)}".clone() })
+        return 1u8
+    }
+    let buf_text = ""
+    let buf_reason = ""
+    let last_flush = std.perf.now_ns()
+    let done_stream = false
+    let aborted = false
+    while !done_stream {
+        let batch_opt = try {
+            cs.next_batch()?
+        } catch {
+            err => {
+                st.abort()
+                tui_emit(ui_ch, waker, hemo.tui.Msg.WorkerError { message: "se cortó el stream del proveedor".clone() })
+                return 1u8
+            }
+        }
+        if batch_opt is .Some(batch) {
+            for j in 0..batch.len() {
+                if batch.get_cloned(j) is .Some(ev) {
+                    match ev {
+                        .TextDelta(t) => {
+                            buf_text.push(t.clone())
+                            st.feed_model_event(hemo.core.ModelEvent.TextDelta(t))
+                        }
+                        .ReasoningDelta(r) => {
+                            buf_reason.push(r.clone())
+                            st.feed_model_event(hemo.core.ModelEvent.ReasoningDelta(r))
+                        }
+                        .ToolCallDelta { index, id, name, args_chunk } => st.feed_model_event(hemo.core.ModelEvent.ToolCallDelta { index: index, id: id, name: name, args_chunk: args_chunk }),
+                        .Usage(u) => st.feed_model_event(hemo.core.ModelEvent.Usage(u)),
+                        .Finish(f) => st.feed_model_event(hemo.core.ModelEvent.Finish(f)),
+                        .Malformed(m) => st.feed_model_event(hemo.core.ModelEvent.Malformed(m)),
+                    }
+                }
+            }
+        } else {
+            done_stream = true
+        }
+        if !done_stream {
+            let now = std.perf.now_ns()
+            if (buf_text.len() > 0u64 || buf_reason.len() > 0u64) && now - last_flush >= 12_000_000u64 {
+                tui_emit_stream(ui_ch, waker, hemo.tui.Msg.StreamFlush { text: buf_text.clone(), reasoning: buf_reason.clone() })
+                buf_text = ""
+                buf_reason = ""
+                last_flush = now
+            }
+            let draining = true
+            while draining {
+                match std.sync.Channel.try_recv(cmd_ch) {
+                    .Ok(cmd) => match cmd {
+                        .Abort => {
+                            aborted = true
+                            done_stream = true
+                        }
+                        .Shutdown => {
+                            aborted = true
+                            done_stream = true
+                        }
+                        .Steer { text } => st.steer(text),
+                        .SetMode { mode: m } => st.set_mode(hemo.tui.mode_from_u8(m)),
+                        .Approval { .. } => (),
+                        .NewSession => (),
+                        .Submit { .. } => (),
+                    }
+                    .Err(_) => draining = false,
+                }
+            }
+        }
+    }
+    if buf_text.len() > 0u64 || buf_reason.len() > 0u64 {
+        tui_emit_stream(ui_ch, waker, hemo.tui.Msg.StreamFlush { text: buf_text.clone(), reasoning: buf_reason.clone() })
+    }
+    if aborted {
+        st.abort()
+        tui_emit(ui_ch, waker, hemo.tui.Msg.Aborted)
+        return 2u8
+    }
+    st.feed_model_end()
+    0u8
+}
+
+fn tui_run_turn(
+    mut st: hemo.core.LoopState,
+    registry: hemo.core.ToolRegistry,
+    cmd_ch: std.sync.Channel<hemo.tui.WorkerCmd>,
+    ui_ch: std.sync.Channel<hemo.tui.Msg>,
+    waker: terminal.Waker,
+    base_url: str,
+    key: str,
+    model: str,
+    cwd: str,
+    env: Vec<str>,
+    allow_local: bool,
+) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    loop {
+        let action = st.next_action(registry)
+        match action {
+            .CallModel { turn: _ } => {
+                tui_emit(ui_ch, waker, hemo.tui.Msg.TurnStarted { turn: st.turn })
+                let code = tui_stream_turn(mut st, registry, cmd_ch, ui_ch, waker, base_url, key, model, allow_local)
+                if code == 1u8 || code == 2u8 {
+                    return code
+                }
+            }
+            .RequestApproval { call, replay: _ } => {
+                tui_emit(ui_ch, waker, hemo.tui.Msg.ApprovalNeeded {
+                    call_id: call.id.clone(), name: call.name.clone(), args_json: clip(call.args_json.clone(), 600u64),
+                })
+                let decided = false
+                let approved = false
+                let abort_wait = false
+                while !decided {
+                    let c = std.sync.Channel.recv(cmd_ch) ?? hemo.tui.WorkerCmd.Shutdown
+                    match c {
+                        .Approval { call_id: cid, allow } => {
+                            if cid == call.id {
+                                approved = allow
+                                decided = true
+                            }
+                        }
+                        .SetMode { mode: m } => st.set_mode(hemo.tui.mode_from_u8(m)),
+                        .Abort => {
+                            decided = true
+                            abort_wait = true
+                        }
+                        .Shutdown => {
+                            decided = true
+                            abort_wait = true
+                        }
+                        _ => (),
+                    }
+                }
+                if abort_wait {
+                    st.abort()
+                    tui_emit(ui_ch, waker, hemo.tui.Msg.Aborted)
+                    return 2u8
+                }
+                st.feed_approval(approved)
+            }
+            .RunTool { call, replay: _ } => {
+                tui_emit(ui_ch, waker, hemo.tui.Msg.ToolStart {
+                    call_id: call.id.clone(), name: call.name.clone(), summary: clip(call.args_json.clone(), 70u64),
+                })
+                let t0 = std.perf.now_ns()
+                let res = hemo.stdtools.run(call.name.clone(), call.args_json.clone(), cwd.clone(), env.clone())
+                let elapsed = std.perf.now_ns() - t0
+                let ms = elapsed / 1_000_000u64
+                tui_emit(ui_ch, waker, hemo.tui.Msg.ToolEnd {
+                    call_id: call.id.clone(), output: clip(res.output.clone(), 4000u64), is_error: res.is_error, duration_ms: ms,
+                })
+                st.feed_tool_result(call.id.clone(), res)
+            }
+            .Done { reason } => {
+                let u = st.session.total_usage
+                tui_emit(ui_ch, waker, hemo.tui.Msg.TurnEnded {
+                    turn: st.turn,
+                    reason_code: tui_reason_code(reason),
+                    denied: st.denied,
+                    prompt_tokens: u.prompt_tokens,
+                    completion_tokens: u.completion_tokens,
+                    total_tokens: u.total_tokens,
+                })
+                return 0u8
+            }
+            .Failed { message } => {
+                tui_emit(ui_ch, waker, hemo.tui.Msg.WorkerError { message: message })
+                return 1u8
+            }
+        }
+    }
+}
+
+fn tui_worker(
+    cmd_ch: std.sync.Channel<hemo.tui.WorkerCmd>,
+    ui_ch: std.sync.Channel<hemo.tui.Msg>,
+    waker: terminal.Waker,
+    base_url: str,
+    key: str,
+    model: str,
+    max_turns: u32,
+    mode: hemo.core.PermissionMode,
+    allow_local: bool,
+    cwd: str,
+    env: Vec<str>,
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    let registry = tui_registry()
+    let fresh: Option<hemo.core.LoopState> = try {
+        Option.Some(tui_new_loop(model.clone(), mode, max_turns)?)
+    } catch {
+        std.os.Errno { .. } => Option.None
+    }
+    let st = match fresh {
+        .Some(v) => v,
+        .None => {
+            tui_emit(ui_ch, waker, hemo.tui.Msg.WorkerError { message: "no se pudo crear la sesión".clone() })
+            return
+        }
+    }
+    tui_emit(ui_ch, waker, hemo.tui.Msg.SessionReset { short_id: tui_short_id(st.session.id.clone()), model: model.clone() })
+    let alive = true
+    while alive {
+        let cmd = std.sync.Channel.recv(cmd_ch) ?? hemo.tui.WorkerCmd.Shutdown
+        match cmd {
+            .Submit { text } => {
+                st.session.push_user(text)
+                let _ = tui_run_turn(mut st, registry, cmd_ch, ui_ch, waker, base_url, key, model, cwd, env, allow_local)
+            }
+            .Steer { text } => st.steer(text),
+            .Approval { .. } => (),
+            .SetMode { mode: m } => st.set_mode(hemo.tui.mode_from_u8(m)),
+            .NewSession => {
+                let fresh2: Option<hemo.core.LoopState> = try {
+                    Option.Some(tui_new_loop(model.clone(), st.mode, max_turns)?)
+                } catch {
+                    std.os.Errno { .. } => Option.None
+                }
+                if fresh2 is .Some(v2) {
+                    st = v2
+                    tui_emit(ui_ch, waker, hemo.tui.Msg.SessionReset { short_id: tui_short_id(st.session.id.clone()), model: model.clone() })
+                } else {
+                    tui_emit(ui_ch, waker, hemo.tui.Msg.WorkerError { message: "no se pudo crear la sesión".clone() })
+                }
+            }
+            .Abort => (),
+            .Shutdown => alive = false,
+        }
+    }
+}
+
+pub fn run_tui(model: str, base_url: str, mode: hemo.core.PermissionMode, max_turns: u32) -> u8
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let allow_local = base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") || base_url.starts_with("http://[::1]")
+    let key = need_key() ?? ""
+    let light = (std.sys.Env.var("HEMO_THEME") ?? "") == "light"
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    let env = tui_child_env()
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let waker = wch.waker()
+    let ui_ch = std.sync.Channel.new<hemo.tui.Msg>(256u64)
+    let cmd_ch = std.sync.Channel.new<hemo.tui.WorkerCmd>(16u64)
+    let config = tui.RunConfig { title: "hemo".clone(), tick_ms: 120u64 }
+    let state = hemo.tui.AppState.new(model.clone(), "…".clone(), hemo.tui.mode_to_u8(mode), light)
+    let rt = tui.Runtime.new<hemo.tui.Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let code = scope {
+        let task = fork {
+            tui_worker(cmd_ch, ui_ch, waker, base_url.clone(), key.clone(), model.clone(), max_turns, mode, allow_local, cwd.clone(), env.clone())
+        }
+        let rc = tui.run(
+            mut rt, mut state, config, wch, ui_ch,
+            { mut s, mut v => hemo.tui.draw(mut s, mut v) },
+            { mut s, move msg => { let act = hemo.tui.update(mut s, move msg); tui_drain(mut s, cmd_ch, waker); act } },
+            { mut s, ev, raw => { let act = hemo.tui.on_event(mut s, ev, raw); tui_drain(mut s, cmd_ch, waker); act } },
+        )
+        let _ = std.sync.Channel.try_send(cmd_ch, hemo.tui.WorkerCmd.Shutdown)
+        let _ = waker.wake()
+        let _ = task.join()
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.close(ui_ch)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move ui_ch)
+        rc
+    }
+    if code == 0i32 { 0u8 } else { 1u8 }
+}

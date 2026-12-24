@@ -1,0 +1,578 @@
+namespace hemo.core
+
+@derive(Copy, Eq, std.Show)
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .System => "system",
+        .User => "user",
+        .Assistant => "assistant",
+        .Tool => "tool",
+    }
+}
+
+@derive(Copy, Eq, std.Default, std.Show)
+pub struct Usage {
+    pub prompt_tokens: u64 = 0
+    pub completion_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+}
+
+pub fn Usage.plus(a: Usage, b: Usage) -> Usage {
+    Usage {
+        prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+        completion_tokens: a.completion_tokens + b.completion_tokens,
+        total_tokens: a.total_tokens + b.total_tokens,
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+    TurnLimit,
+    Other,
+}
+
+pub fn FinishReason.from_wire(s: str) -> FinishReason {
+    match s {
+        "stop" => .Stop,
+        "length" => .Length,
+        "tool_calls" => .ToolCalls,
+        "content_filter" => .ContentFilter,
+        _ => .Other,
+    }
+}
+
+pub fn FinishReason.as_str(f: FinishReason) -> str {
+    match f {
+        .Stop => "stop",
+        .Length => "length",
+        .ToolCalls => "tool_calls",
+        .ContentFilter => "content_filter",
+        .TurnLimit => "turn_limit",
+        .Other => "other",
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum ReplayPolicy {
+    Safe,
+    UnsafeOnce,
+}
+
+pub fn ReplayPolicy.as_str(p: ReplayPolicy) -> str {
+    match p {
+        .Safe => "safe",
+        .UnsafeOnce => "unsafe_once",
+    }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum PermissionMode {
+    ReadOnly,
+    Ask,
+    Autonomous,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Decision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Fixed order: safe tools are always allowed; unsafe tools depend on the mode.
+pub fn decide(mode: PermissionMode, replay: ReplayPolicy) -> Decision {
+    match mode {
+        .Autonomous => .Allow,
+        .ReadOnly => match replay {
+            .Safe => .Allow,
+            .UnsafeOnce => .Deny,
+        },
+        .Ask => match replay {
+            .Safe => .Allow,
+            .UnsafeOnce => .Ask,
+        },
+    }
+}
+
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub args_json: str,
+}
+
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub parameters_json: str,
+    pub replay: ReplayPolicy,
+}
+
+pub struct ToolCallResult {
+    pub output: str,
+    pub is_error: bool,
+}
+
+pub struct ToolRegistry {
+    pub specs: Vec<ToolSpec>,
+}
+
+pub fn ToolRegistry.new() -> ToolRegistry {
+    ToolRegistry { specs: [] }
+}
+
+/// Register a tool spec; a duplicate name is ignored (first registration wins).
+pub fn ToolRegistry.register(mut r: ToolRegistry, move spec: ToolSpec) {
+    if r.find(spec.name).is_none() {
+        r.specs.push(spec)
+    }
+}
+
+pub fn ToolRegistry.find(r: ToolRegistry, name: str) -> Option<ToolSpec> {
+    for i in 0..r.specs.len() {
+        if r.specs.get_cloned(i) is .Some(spec) {
+            if spec.name == name {
+                return Option.Some(spec)
+            }
+        }
+    }
+    Option.None
+}
+
+pub enum ModelEvent {
+    TextDelta(str),
+    ReasoningDelta(str),
+    ToolCallDelta { index: u32, id: str, name: str, args_chunk: str },
+    Usage(Usage),
+    Finish(FinishReason),
+    Malformed(str),
+}
+
+pub struct Message {
+    pub role: Role,
+    pub content: str,
+    pub reasoning: str,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_call_id: str,
+}
+
+pub struct Session {
+    pub id: str,
+    pub provider: str,
+    pub model: str,
+    pub messages: Vec<Message>,
+    pub pending: str,
+    pub pending_reasoning: str,
+    pending_calls: Vec<ToolCall>,
+    pub turn_usage: Usage,
+    pub total_usage: Usage,
+    pub finish: Option<FinishReason>,
+}
+
+pub fn Session.new(move id: str, move provider: str, move model: str) -> Session {
+    Session {
+        id: id,
+        provider: provider,
+        model: model,
+        messages: [],
+        pending: "",
+        pending_reasoning: "",
+        pending_calls: [],
+        turn_usage: Usage {},
+        total_usage: Usage {},
+        finish: Option.None,
+    }
+}
+
+pub fn Session.push_system(mut s: Session, move text: str) {
+    s.messages.push(Message { role: .System, content: text, reasoning: "", tool_calls: [], tool_call_id: "" })
+}
+
+pub fn Session.push_user(mut s: Session, move text: str) {
+    s.messages.push(Message { role: .User, content: text, reasoning: "", tool_calls: [], tool_call_id: "" })
+}
+
+pub fn Session.push_assistant(mut s: Session, move text: str) {
+    s.messages.push(Message { role: .Assistant, content: text, reasoning: "", tool_calls: [], tool_call_id: "" })
+}
+
+pub fn Session.push_tool(mut s: Session, move call_id: str, move output: str) {
+    s.messages.push(Message { role: .Tool, content: output, reasoning: "", tool_calls: [], tool_call_id: call_id })
+}
+
+pub fn Session.apply(mut s: Session, move ev: ModelEvent) {
+    match move ev {
+        .TextDelta(t) => s.pending.push(t),
+        .ReasoningDelta(t) => s.pending_reasoning.push(t),
+        .ToolCallDelta { index, id, name, args_chunk } => {
+            let i = index.to_u64()
+            if i > 127 {
+                return
+            }
+            while s.pending_calls.len() <= i {
+                s.pending_calls.push(ToolCall { id: "", name: "", args_json: "" })
+            }
+            if id.len() > 0 {
+                s.pending_calls[i].id = id
+            }
+            if name.len() > 0 {
+                s.pending_calls[i].name = name
+            }
+            s.pending_calls[i].args_json.push(args_chunk)
+        }
+        .Usage(u) => {
+            s.turn_usage = u
+            s.total_usage = s.total_usage.plus(u)
+        }
+        .Finish(f) => s.finish = Option.Some(f),
+        .Malformed(_) => ()
+    }
+}
+
+/// Close the assistant stream: store one assistant message (with any tool calls) and
+/// return the tool calls it requested.
+pub fn Session.commit_assistant(mut s: Session) -> Vec<ToolCall> {
+    let calls = s.pending_calls.clone()
+    let content = s.pending.clone()
+    let reasoning = s.pending_reasoning.clone()
+    s.messages.push(Message { role: .Assistant, content: content, reasoning: reasoning, tool_calls: calls.clone(), tool_call_id: "" })
+    s.pending = ""
+    s.pending_reasoning = ""
+    s.pending_calls = []
+    s.finish = Option.None
+    calls
+}
+
+pub fn Session.start_turn(mut s: Session) {
+    s.turn_usage = Usage {}
+}
+
+/// Abort the in-flight assistant stream: keep the partial text (without tool calls).
+pub fn Session.abort_turn(mut s: Session) {
+    let content = s.pending.clone()
+    let reasoning = s.pending_reasoning.clone()
+    if content.len() > 0 || reasoning.len() > 0 {
+        s.messages.push(Message { role: .Assistant, content: content, reasoning: reasoning, tool_calls: [], tool_call_id: "" })
+    }
+    s.pending = ""
+    s.pending_reasoning = ""
+    s.pending_calls = []
+    s.finish = Option.None
+}
+
+// ---------------------------------------------------------------------------
+// Sans-I/O agent loop state machine
+// ---------------------------------------------------------------------------
+
+pub enum StepAction {
+    CallModel { turn: u32 },
+    RequestApproval { call: ToolCall, replay: ReplayPolicy },
+    RunTool { call: ToolCall, replay: ReplayPolicy },
+    Done { reason: FinishReason },
+    Failed { message: str },
+}
+
+@derive(Copy, Eq, std.Show)
+enum Phase {
+    NeedModel,
+    Streaming,
+    NeedTool,
+    AwaitApproval,
+    Done,
+    Failed,
+}
+
+pub struct LoopState {
+    pub session: Session,
+    pub turn: u32,
+    pub max_turns: u32,
+    pub mode: PermissionMode,
+    pub denied: u32,
+    phase: Phase,
+    calls: Vec<ToolCall>,
+    idx: u64,
+    approved: bool,
+    steers: Vec<str>,
+    reason: FinishReason,
+    error: str,
+}
+
+pub fn LoopState.new(session: Session, max_turns: u32, mode: PermissionMode) -> LoopState {
+    LoopState {
+        session: session.clone(),
+        turn: 0,
+        max_turns: max_turns,
+        mode: mode,
+        denied: 0,
+        phase: .NeedModel,
+        calls: [],
+        idx: 0,
+        approved: false,
+        steers: [],
+        reason: .Other,
+        error: "",
+    }
+}
+
+/// Ask the loop what the host must do next. Pure state transition: no I/O.
+pub fn LoopState.next_action(mut s: LoopState, registry: ToolRegistry) -> StepAction {
+    loop {
+        match s.phase {
+            .NeedModel => {
+                if s.turn >= s.max_turns {
+                    s.phase = .Done
+                    s.reason = .TurnLimit
+                    continue
+                }
+                s.turn += 1
+                s.session.start_turn()
+                s.phase = .Streaming
+                return StepAction.CallModel { turn: s.turn }
+            }
+            .Streaming => {
+                s.phase = .Failed
+                s.error = "model stream not finished"
+                return StepAction.Failed { message: s.error.clone() }
+            }
+            .NeedTool => {
+                if s.idx >= s.calls.len() {
+                    s.phase = .NeedModel
+                    continue
+                }
+                let call = s.calls.get_cloned(s.idx) ?? ToolCall { id: "", name: "", args_json: "" }
+                match registry.find(call.name) {
+                    .None => {
+                        s.session.push_tool(call.id.clone(), "error: unknown tool '${call.name}'")
+                        s.idx += 1
+                        continue
+                    }
+                    .Some(spec) => {
+                        match decide(s.mode, spec.replay) {
+                            .Allow => return StepAction.RunTool { call: call, replay: spec.replay }
+                            .Ask => {
+                                if s.approved {
+                                    s.approved = false
+                                    return StepAction.RunTool { call: call, replay: spec.replay }
+                                }
+                                s.phase = .AwaitApproval
+                                return StepAction.RequestApproval { call: call, replay: spec.replay }
+                            }
+                            .Deny => {
+                                s.denied += 1
+                                s.session.push_tool(call.id.clone(), "error: denied by permission policy (${call.name} is not read-only)")
+                                s.idx += 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+            .AwaitApproval => {
+                s.phase = .Failed
+                s.error = "approval pending"
+                return StepAction.Failed { message: s.error.clone() }
+            }
+            .Done => return StepAction.Done { reason: s.reason },
+            .Failed => return StepAction.Failed { message: s.error.clone() },
+        }
+    }
+}
+
+pub fn LoopState.feed_model_event(mut s: LoopState, move ev: ModelEvent) {
+    s.session.apply(move ev)
+}
+
+/// Finish the current model stream: commit the assistant message and queue its tool calls.
+pub fn LoopState.feed_model_end(mut s: LoopState) {
+    if s.phase != .Streaming {
+        return
+    }
+    let fin = match s.session.finish {
+        .Some(f) => f,
+        .None => FinishReason.Other,
+    }
+    let calls = s.session.commit_assistant()
+    if calls.len() == 0 {
+        s.phase = .Done
+        s.reason = fin
+        s.apply_steers()
+    } else {
+        s.calls = calls
+        s.idx = 0
+        s.phase = .NeedTool
+    }
+}
+
+/// Append queued steer messages as user turns and resume the loop when a turn just ended.
+priv fn LoopState.apply_steers(mut s: LoopState) {
+    if s.phase == .Done && !(s.reason is .TurnLimit) && s.steers.len() > 0 {
+        for i in 0..s.steers.len() {
+            if s.steers.get_cloned(i) is .Some(t) {
+                s.session.push_user(t)
+            }
+        }
+        s.steers = []
+        s.phase = .NeedModel
+    }
+}
+
+pub fn LoopState.set_mode(mut s: LoopState, mode: PermissionMode) {
+    s.mode = mode
+}
+
+/// Queue a message to be injected as the next user turn when the current turn ends.
+pub fn LoopState.steer(mut s: LoopState, move text: str) {
+    s.steers.push(text)
+}
+
+/// Abort the current turn (Esc): keep partial text, drop pending tool calls, go back to idle.
+pub fn LoopState.abort(mut s: LoopState) {
+    s.phase = .NeedModel
+    s.approved = false
+    s.calls = []
+    s.idx = 0
+    s.steers = []
+    s.session.abort_turn()
+}
+
+pub fn LoopState.feed_approval(mut s: LoopState, approved: bool) {
+    if s.phase != .AwaitApproval {
+        return
+    }
+    if approved {
+        s.approved = true
+        s.phase = .NeedTool
+        return
+    }
+    if s.calls.get_cloned(s.idx) is .Some(call) {
+        s.denied += 1
+        s.session.push_tool(call.id.clone(), "error: denied by the user")
+    }
+    s.approved = false
+    s.idx += 1
+    s.phase = .NeedTool
+}
+
+pub fn LoopState.feed_tool_result(mut s: LoopState, call_id: str, move result: ToolCallResult) {
+    s.session.push_tool(call_id.clone(), result.output.clone())
+    s.idx += 1
+    if s.phase == .NeedTool && s.idx >= s.calls.len() {
+        s.phase = .NeedModel
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "text deltas accumulate and commit as one assistant message" {
+    let s = Session.new("s1", "opencode", "deepseek-v4.1-flash")
+    s.push_system("eres breve")
+    s.push_user("di OK")
+    s.apply(ModelEvent.TextDelta("O"))
+    s.apply(ModelEvent.ReasoningDelta("pensando"))
+    s.apply(ModelEvent.TextDelta("K"))
+    s.apply(ModelEvent.Usage(Usage { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 }))
+    s.apply(ModelEvent.Finish(FinishReason.Stop))
+    assert s.pending == "OK"
+    assert s.turn_usage.total_tokens == 12
+    assert s.total_usage.total_tokens == 12
+    assert s.finish is .Some(f) && f is .Stop
+    s.commit_assistant()
+    assert s.messages.len() == 3
+    let last = s.messages.get(2) ?? fail std.NotFound {}
+    assert last.role is .Assistant
+    assert last.content == "OK"
+    assert last.reasoning == "pensando"
+    assert s.pending == ""
+    assert s.finish is .None
+}
+
+test "usage accumulates across turns" {
+    let s = Session.new("s1", "opencode", "m")
+    s.apply(ModelEvent.Usage(Usage { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 }))
+    s.apply(ModelEvent.Usage(Usage { prompt_tokens: 20, completion_tokens: 3, total_tokens: 23 }))
+    assert s.turn_usage.total_tokens == 23
+    assert s.total_usage.total_tokens == 35
+    assert s.total_usage.prompt_tokens == 30
+}
+
+test "tool call deltas assemble by index" {
+    let s = Session.new("s1", "opencode", "m")
+    s.apply(ModelEvent.ToolCallDelta { index: 0, id: "call_a", name: "read", args_chunk: "" })
+    s.apply(ModelEvent.ToolCallDelta { index: 0, id: "", name: "", args_chunk: "{\"path\":" })
+    s.apply(ModelEvent.ToolCallDelta { index: 0, id: "", name: "", args_chunk: "\"a.txt\"}" })
+    s.apply(ModelEvent.ToolCallDelta { index: 1, id: "call_b", name: "bash", args_chunk: "{\"command\":\"ls\"}" })
+    let calls = s.commit_assistant()
+    assert calls.len() == 2
+    let first = calls.get(0) ?? fail std.NotFound {}
+    assert first.id == "call_a"
+    assert first.name == "read"
+    assert first.args_json == "{\"path\":\"a.txt\"}"
+    let second = calls.get(1) ?? fail std.NotFound {}
+    assert second.name == "bash"
+    assert second.args_json == "{\"command\":\"ls\"}"
+}
+
+test "loop asks approval for unsafe tools and finishes after tool result" {
+    let s = Session.new("s1", "opencode", "m")
+    let registry = ToolRegistry.new()
+    registry.register(ToolSpec { name: "read", description: "r", parameters_json: "{}", replay: .Safe })
+    registry.register(ToolSpec { name: "bash", description: "b", parameters_json: "{}", replay: .UnsafeOnce })
+    let st = LoopState.new(s, 4, .Ask)
+    st.session.push_user("mira el archivo")
+    let a1 = st.next_action(registry)
+    assert a1 is .CallModel { turn: t } && t == 1
+    st.feed_model_event(ModelEvent.ToolCallDelta { index: 0, id: "c1", name: "bash", args_chunk: "{\"command\":\"ls\"}" })
+    st.feed_model_event(ModelEvent.Finish(FinishReason.ToolCalls))
+    st.feed_model_end()
+    let a2 = st.next_action(registry)
+    match a2 {
+        .RequestApproval { call, replay } => {
+            assert call.name == "bash"
+            assert replay is .UnsafeOnce
+        }
+        _ => fail std.NotFound {}
+    }
+    st.feed_approval(true)
+    let a3 = st.next_action(registry)
+    match a3 {
+        .RunTool { call: c2, .. } => assert c2.id == "c1",
+        _ => fail std.NotFound {}
+    }
+    st.feed_tool_result("c1", ToolCallResult { output: "ok", is_error: false })
+    let a4 = st.next_action(registry)
+    assert a4 is .CallModel { turn: t2 } && t2 == 2
+}
+
+test "read-only mode denies unsafe tools without asking" {
+    let s = Session.new("s1", "opencode", "m")
+    let registry = ToolRegistry.new()
+    registry.register(ToolSpec { name: "bash", description: "b", parameters_json: "{}", replay: .UnsafeOnce })
+    registry.register(ToolSpec { name: "read", description: "r", parameters_json: "{}", replay: .Safe })
+    let st = LoopState.new(s, 4, .ReadOnly)
+    st.next_action(registry)
+    st.feed_model_event(ModelEvent.ToolCallDelta { index: 0, id: "c1", name: "bash", args_chunk: "{}" })
+    st.feed_model_event(ModelEvent.ToolCallDelta { index: 1, id: "c2", name: "read", args_chunk: "{}" })
+    st.feed_model_event(ModelEvent.Finish(FinishReason.ToolCalls))
+    st.feed_model_end()
+    let a = st.next_action(registry)
+    assert st.denied == 1
+    match a {
+        .RunTool { call, replay } => {
+            assert call.id == "c2"
+            assert replay is .Safe
+        }
+        _ => fail std.NotFound {}
+    }
+}

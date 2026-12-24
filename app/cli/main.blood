@@ -1,0 +1,374 @@
+namespace hemo.cli
+
+const VERSION: str = "0.4.0"
+const DEFAULT_BASE_URL: str = "https://opencode.ai/zen/go/v1"
+const DEFAULT_MODEL: str = "deepseek-v4.1-flash"
+const DEFAULT_MAX_TURNS: u32 = 16
+const DEFAULT_SYSTEM: str = "Eres hemo, un agente de terminal mínimo y rápido. Responde con precisión, en el idioma del usuario y sin relleno. Usa las herramientas disponibles cuando aporten datos reales; no inventes contenido de archivos."
+
+@derive(std.Show, Copy, Eq)
+pub struct Exit {
+    pub code: u8
+}
+
+fn usage() -> str {
+    "hemo 0.4.0 — harness agéntico mínimo\nuso:\n  hemo                 abre la TUI (pantalla completa)\n  hemo tui [opciones]  abre la TUI con --model, --base-url, --max-turns, --autonomous, --read-only\n  hemo run -p \"<prompt>\" [opciones]   modo headless (text|jsonl)\n  hemo --version | --help\nopciones:\n  --model M            modelo (def. deepseek-v4.1-flash)\n  --format text|jsonl  salida de run (def. text)\n  --base-url URL       endpoint OpenAI-compatible (def. OpenCode Go)\n  --max-turns N        vueltas máximas del loop (def. 16)\n  --autonomous         modo autónomo: todo aprobado sin preguntar (control total)\n  --read-only          solo herramientas de lectura\n  (por defecto ask: lectura auto; write/edit/bash piden confirmación)\n  HEMO_THEME=light     tema claro en la TUI\nherramientas: read, write, edit, bash\n"
+}
+
+fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+/// Write to stdout, ignoring I/O errors (used on paths that must not leave a linear stream open).
+fn emit(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+fn need_key() -> str needs { std.sys.Env } fails { std.NotFound } {
+    match std.sys.Env.var("OPENCODE_GO_API_KEY") {
+        .Some(k) => k,
+        .None => fail std.NotFound {}
+    }
+}
+
+fn clip(s: str, max: u64) -> str {
+    if s.len() <= max {
+        s.clone()
+    } else {
+        let b = s.floor_char_boundary(max)
+        "${s[0..b]}…"
+    }
+}
+
+pub fn tui_child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(v) {
+        env.push("PATH=${v}")
+    }
+    if std.sys.Env.var("HOME") is .Some(v) {
+        env.push("HOME=${v}")
+    }
+    env.push("TERM=dumb".clone())
+    env.push("LANG=C.UTF-8".clone())
+    env
+}
+
+fn jbool(b: bool) -> str {
+    if b {
+        "true".clone()
+    } else {
+        "false".clone()
+    }
+}
+
+fn next_val(args: Vec<str>, i: u64) -> Option<str> {
+    if i + 1 >= args.len() {
+        return Option.None
+    }
+    let v = args.get(i + 1) ?? ""
+    if v.starts_with("--") {
+        return Option.None
+    }
+    Option.Some(v)
+}
+
+fn ask_approval(call: hemo.core.ToolCall, replay: hemo.core.ReplayPolicy) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let preview = clip(call.args_json.clone(), 400)
+    out("\n¿Aprobar ${call.name} (${replay.as_str()}) ${preview}? [y/N] ")?
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut buf)?
+    if n == 0 {
+        out("\n")?
+        return false
+    }
+    let s = buf.to_str() ?? ""
+    let t = s.trim()
+    t.starts_with("y") || t.starts_with("Y") || t.starts_with("s") || t.starts_with("S")
+}
+
+fn run_prompt(args: Vec<str>) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+    fails { http.ClientError, http.InvalidHeader, std.json.Bad, hemo.provider.Error, std.sys.IoError, std.NotFound, std.os.Errno } {
+    let prompt = ""
+    let model = DEFAULT_MODEL.clone()
+    let format = "text".clone()
+    let base_url = DEFAULT_BASE_URL.clone()
+    let max_turns: u32 = DEFAULT_MAX_TURNS
+    let mode = hemo.core.PermissionMode.Ask
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args.get(i) ?? ""
+        if a == "-p" || a == "--prompt" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    prompt = v
+                    i += 2
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de $a")
+                    return 2
+                }
+            }
+        } else if a == "--model" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    model = v
+                    i += 2
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --model")
+                    return 2
+                }
+            }
+        } else if a == "--format" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    if v == "text" || v == "jsonl" {
+                        format = v
+                    } else {
+                        std.sys.Stdio.eprintln("hemo: formato desconocido '$v' (usa text o jsonl)")
+                        return 2
+                    }
+                    i += 2
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --format")
+                    return 2
+                }
+            }
+        } else if a == "--base-url" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    base_url = v
+                    i += 2
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --base-url")
+                    return 2
+                }
+            }
+        } else if a == "--max-turns" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    let parsed = try { std.num.parse_u64(v)? } catch { err => 0 }
+                    max_turns = parsed.to_u32()
+                    if parsed == 0 {
+                        std.sys.Stdio.eprintln("hemo: --max-turns necesita un entero > 0")
+                        return 2
+                    }
+                    i += 2
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --max-turns")
+                    return 2
+                }
+            }
+        } else if a == "--autonomous" {
+            mode = .Autonomous
+            i += 1
+        } else if a == "--read-only" {
+            mode = .ReadOnly
+            i += 1
+        } else if a.starts_with("--") {
+            std.sys.Stdio.eprintln("hemo: opción desconocida $a")
+            return 2
+        } else {
+            if prompt == "" {
+                prompt = a.clone()
+            }
+            i += 1
+        }
+    }
+    if prompt == "" {
+        std.sys.Stdio.eprintln("hemo: falta -p \"<prompt>\"")
+        return 2
+    }
+    let allow_local = base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") || base_url.starts_with("http://[::1]")
+    let key = if base_url.contains("opencode.ai/") {
+        need_key()?
+    } else {
+        std.sys.Env.var("OPENCODE_GO_API_KEY") ?? ""
+    }
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    let child_env = tui_child_env()
+    let sid = std.Uuid.v7().text()?
+    let session = hemo.core.Session.new(sid, "opencode".clone(), model.clone())
+    let st = hemo.core.LoopState.new(session, max_turns, mode)
+    st.session.push_system(DEFAULT_SYSTEM.clone())
+    st.session.push_user(prompt.clone())
+    let registry = hemo.core.ToolRegistry.new()
+    let all_specs = hemo.stdtools.specs()
+    for k in 0..all_specs.len() {
+        if all_specs.get_cloned(k) is .Some(sp) {
+            registry.register(sp)
+        }
+    }
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let tok = cancel.token()
+    let jsonl = format == "jsonl"
+    loop {
+        let action = st.next_action(registry)
+        match action {
+            .CallModel { turn } => {
+                let cs = hemo.provider.open_stream(
+                    base_url.clone(), key.clone(), st.session.id.clone(), model.clone(),
+                    st.session.messages.clone(), registry.specs.clone(), allow_local, tok,
+                )?
+                let status = cs.status()
+                if status != 200 {
+                    let body = cs.error_body()
+                    hemo.provider.ChatStream.close(move cs)
+                    std.sys.Stdio.eprintln("hemo: el proveedor respondió HTTP ${status}: ${clip(body, 500)}")
+                    return 1
+                }
+                loop {
+                    let batch_opt = try {
+                        cs.next_batch()?
+                    } catch {
+                        err => {
+                            hemo.provider.ChatStream.close(move cs)
+                            std.sys.Stdio.eprintln("hemo: se cortó el stream del proveedor (error de red o JSON inválido)")
+                            return 1
+                        }
+                    }
+                    let .Some(batch) = batch_opt else { break () }
+                    for j in 0..batch.len() {
+                        if batch.get_cloned(j) is .Some(ev) {
+                            match ev {
+                                .TextDelta(t) => {
+                                    if jsonl {
+                                        emit("{\"type\":\"text_delta\",\"text\":${std.json.encode(t.clone())}}\n")
+                                    } else {
+                                        emit(t.clone())
+                                    }
+                                    st.feed_model_event(hemo.core.ModelEvent.TextDelta(t))
+                                }
+                                .ReasoningDelta(r) => {
+                                    if jsonl {
+                                        emit("{\"type\":\"reasoning_delta\",\"text\":${std.json.encode(r.clone())}}\n")
+                                    }
+                                    st.feed_model_event(hemo.core.ModelEvent.ReasoningDelta(r))
+                                }
+                                .ToolCallDelta { index, id, name, args_chunk } => {
+                                    st.feed_model_event(hemo.core.ModelEvent.ToolCallDelta { index: index, id: id, name: name, args_chunk: args_chunk })
+                                }
+                                .Usage(u) => st.feed_model_event(hemo.core.ModelEvent.Usage(u)),
+                                .Finish(f) => st.feed_model_event(hemo.core.ModelEvent.Finish(f)),
+                                .Malformed(m) => st.feed_model_event(hemo.core.ModelEvent.Malformed(m)),
+                            }
+                        }
+                    }
+                }
+                hemo.provider.ChatStream.close(move cs)
+                st.feed_model_end()
+                if jsonl {
+                    out("{\"type\":\"turn_end\",\"turn\":${turn}}\n")?
+                } else {
+                    out("\n")?
+                }
+            }
+            .RequestApproval { call, replay } => {
+                if jsonl {
+                    out("{\"type\":\"approval_request\",\"tool\":${std.json.encode(call.name.clone())},\"args\":${std.json.encode(clip(call.args_json.clone(), 400))}}\n")?
+                    st.feed_approval(false)
+                } else {
+                    let ok = ask_approval(call.clone(), replay)?
+                    st.feed_approval(ok)
+                }
+            }
+            .RunTool { call, replay: _ } => {
+                if jsonl {
+                    out("{\"type\":\"tool_start\",\"tool\":${std.json.encode(call.name.clone())},\"args\":${std.json.encode(clip(call.args_json.clone(), 400))}}\n")?
+                } else {
+                    std.sys.Stdio.eprintln("→ ${call.name} ${clip(call.args_json.clone(), 120)}")
+                }
+                let res = hemo.stdtools.run(call.name.clone(), call.args_json.clone(), cwd.clone(), child_env.clone())
+                if jsonl {
+                    out("{\"type\":\"tool_result\",\"tool\":${std.json.encode(call.name.clone())},\"is_error\":${jbool(res.is_error)},\"output\":${std.json.encode(clip(res.output.clone(), 4000))}}\n")?
+                } else {
+                    if res.is_error {
+                        std.sys.Stdio.eprintln("← ${call.name}: error: ${clip(res.output.clone(), 300)}")
+                    } else {
+                        std.sys.Stdio.eprintln("← ${call.name}: ${clip(res.output.clone(), 120)}")
+                    }
+                }
+                let cid = call.id.clone()
+                st.feed_tool_result(cid, res)
+            }
+            .Done { reason } => {
+                let used = st.session.total_usage
+                if jsonl {
+                    out("{\"type\":\"done\",\"reason\":\"${reason.as_str()}\",\"turns\":${st.turn},\"usage\":{\"prompt_tokens\":${used.prompt_tokens},\"completion_tokens\":${used.completion_tokens},\"total_tokens\":${used.total_tokens}}}\n")?
+                } else {
+                    std.sys.Stdio.eprintln("hemo: ${reason.as_str()} · vueltas=${st.turn} · tokens in=${used.prompt_tokens} out=${used.completion_tokens} total=${used.total_tokens} · denegadas=${st.denied}")
+                }
+                if reason is .TurnLimit {
+                    return 3
+                }
+                return 0
+            }
+            .Failed { message } => {
+                std.sys.Stdio.eprintln("hemo: failed: ${message}")
+                return 1
+            }
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.ClientError, http.InvalidHeader, std.json.Bad, hemo.provider.Error, Exit, std.NotFound, std.os.Errno } {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup,
+        std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            let o = parse_tui_opts(args)
+            let code = run_tui(o.model, o.base_url, hemo.tui.mode_from_u8(o.mode), o.max_turns)
+            if code != 0u8 {
+                fail Exit { code: code }
+            }
+            return
+        }
+        let cmd = args.get(0) ?? ""
+        if cmd == "tui" {
+            let o = parse_tui_opts(args)
+            if !o.ok {
+                out(usage())?
+                fail Exit { code: 2 }
+            }
+            let code = run_tui(o.model, o.base_url, hemo.tui.mode_from_u8(o.mode), o.max_turns)
+            if code != 0u8 {
+                fail Exit { code: code }
+            }
+            return
+        }
+        if cmd == "--version" || cmd == "-V" {
+            out("hemo ${VERSION}\n")?
+            return
+        }
+        if cmd == "--help" || cmd == "-h" {
+            out(usage())?
+            return
+        }
+        if cmd == "run" {
+            let code = run_prompt(args)?
+            if code != 0 {
+                fail Exit { code: code }
+            }
+            return
+        }
+        if cmd == "resume" {
+            out("hemo: resume llegará en la Fase 3 (durabilidad)\n")?
+            fail Exit { code: 2 }
+        }
+        out(usage())?
+        fail Exit { code: 2 }
+    }
+}

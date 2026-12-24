@@ -1,0 +1,250 @@
+namespace hemo.stdtools
+
+const MAX_READ: u64 = 262144
+const MAX_OUTPUT: u64 = 65536
+
+/// Tool specs registered by the CLI (plugin level 3, built into the binary).
+pub fn specs() -> Vec<hemo.core.ToolSpec> {
+    [
+        hemo.core.ToolSpec {
+            name: "read".clone(),
+            description: "Read a text file. Paths are relative to the working directory. Returns the content (up to 256 KB).".clone(),
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string","description":"File path"}},"required":["path"],"additionalProperties":false}"#.clone(),
+            replay: .Safe,
+        },
+        hemo.core.ToolSpec {
+            name: "write".clone(),
+            description: "Create or overwrite a file with the given content (atomic write).".clone(),
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}"#.clone(),
+            replay: .UnsafeOnce,
+        },
+        hemo.core.ToolSpec {
+            name: "edit".clone(),
+            description: "Replace every occurrence of 'old' with 'new' in a text file. Fails if 'old' is not present.".clone(),
+            parameters_json: r#"{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"],"additionalProperties":false}"#.clone(),
+            replay: .UnsafeOnce,
+        },
+        hemo.core.ToolSpec {
+            name: "bash".clone(),
+            description: "Run a shell command in the working directory. Returns stdout, stderr and the exit code. Default timeout 30 s.".clone(),
+            parameters_json: r#"{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","description":"Optional timeout in milliseconds (default 30000)"}},"required":["command"],"additionalProperties":false}"#.clone(),
+            replay: .UnsafeOnce,
+        },
+    ]
+}
+
+fn ok(move text: str) -> hemo.core.ToolCallResult {
+    hemo.core.ToolCallResult { output: text, is_error: false }
+}
+
+fn err(move text: str) -> hemo.core.ToolCallResult {
+    hemo.core.ToolCallResult { output: text, is_error: true }
+}
+
+fn io_kind(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found".clone(),
+        .Denied => "permission denied".clone(),
+        .Exists => "already exists".clone(),
+        .NotDir => "not a directory".clone(),
+        .IsDir => "is a directory".clone(),
+        .Invalid => "invalid argument".clone(),
+        .NotEmpty => "not empty".clone(),
+        .TimedOut => "timed out".clone(),
+        .BrokenPipe => "broken pipe".clone(),
+        .UnexpectedEof => "unexpected eof".clone(),
+        .WouldBlock => "would block".clone(),
+        .Other { code } => "os error ${code}",
+    }
+}
+
+fn clip(s: str, max: u64) -> str {
+    if s.len() <= max {
+        s.clone()
+    } else {
+        let b = s.floor_char_boundary(max)
+        "${s[0..b]}\n… (truncado)"
+    }
+}
+
+fn resolve(cwd: str, path: str) -> str {
+    if path.starts_with("/") {
+        path.clone()
+    } else {
+        std.path.join(cwd, path)
+    }
+}
+
+fn arg_str(args_json: str, key: str) -> Option<str> {
+    let c = std.json.Cursor.new(args_json)
+    return c.opt_str(key) ?? Option.None
+}
+
+fn arg_u64(args_json: str, key: str) -> Option<u64> {
+    let c = std.json.Cursor.new(args_json)
+    return c.opt_u64(key) ?? Option.None
+}
+
+fn read_tool(args_json: str, cwd: str) -> hemo.core.ToolCallResult needs { std.sys.Fs } {
+    let path = match arg_str(args_json, "path") {
+        .Some(p) => p,
+        .None => return err("read: falta 'path'".clone()),
+    }
+    let full = resolve(cwd, path)
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full, MAX_READ)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err("read: ${io_kind(kind)}")
+    }
+    let text = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return err("read: el archivo no es UTF-8 válido")
+    }
+    ok(clip(text, MAX_READ))
+}
+
+fn write_tool(args_json: str, cwd: str) -> hemo.core.ToolCallResult needs { std.sys.Fs } {
+    let path = match arg_str(args_json, "path") {
+        .Some(p) => p,
+        .None => return err("write: falta 'path'".clone()),
+    }
+    let content = match arg_str(args_json, "content") {
+        .Some(v) => v,
+        .None => return err("write: falta 'content'".clone()),
+    }
+    let full = resolve(cwd, path)
+    let parent = std.path.parent(full) ?? ""
+    if parent.len() > 0 {
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            std.sys.IoError { kind, .. } => return err("write: ${io_kind(kind)}")
+        }
+    }
+    try {
+        std.sys.Fs.write_atomic(full, std.bytes.of_str(content))?
+    } catch {
+        std.sys.IoError { kind, .. } => return err("write: ${io_kind(kind)}")
+    }
+    ok("escrito ${full} (${content.len()} bytes)")
+}
+
+fn edit_tool(args_json: str, cwd: str) -> hemo.core.ToolCallResult needs { std.sys.Fs } {
+    let path = match arg_str(args_json, "path") {
+        .Some(p) => p,
+        .None => return err("edit: falta 'path'".clone()),
+    }
+    let old = match arg_str(args_json, "old") {
+        .Some(v) => v,
+        .None => return err("edit: falta 'old'".clone()),
+    }
+    let new = match arg_str(args_json, "new") {
+        .Some(v) => v,
+        .None => return err("edit: falta 'new'".clone()),
+    }
+    if old.len() == 0 {
+        return err("edit: 'old' no puede estar vacío")
+    }
+    let full = resolve(cwd, path)
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded_nofollow(full.clone(), MAX_READ)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err("edit: ${io_kind(kind)}")
+    }
+    let text = try {
+        bytes.to_str()?
+    } catch {
+        std.Malformed { .. } => return err("edit: el archivo no es UTF-8 válido")
+    }
+    if !text.contains(old) {
+        return err("edit: no se encontró el texto a reemplazar en ${full}")
+    }
+    let updated = text.replace(old, new)
+    try {
+        std.sys.Fs.write_atomic(full, std.bytes.of_str(updated))?
+    } catch {
+        std.sys.IoError { kind, .. } => return err("edit: ${io_kind(kind)}")
+    }
+    ok("editado ${full}")
+}
+
+fn bash_tool(args_json: str, cwd: str, env: Vec<str>) -> hemo.core.ToolCallResult
+    needs { std.sys.Process } {
+    let command = match arg_str(args_json, "command") {
+        .Some(v) => v,
+        .None => return err("bash: falta 'command'".clone()),
+    }
+    let timeout_ms = match arg_u64(args_json, "timeout_ms") {
+        .Some(v) => if v > 600000 { 600000 } else { v },
+        .None => 30000,
+    }
+    let cmd = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, command)
+    std.sys.in_dir(mut cmd, cwd)
+    cmd.env = Option.Some(env.clone())
+    cmd.timeout_ns = timeout_ms * 1_000_000
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, .. } => return err("bash: ${io_kind(kind)}")
+    }
+    let failed = match out.status {
+        .Code { code } => code != 0,
+        .Signal { .. } => true,
+        .Unknown => true,
+    }
+    let code = match out.status {
+        .Code { code } => "exit ${code}",
+        .Signal { number } => "signal ${number}",
+        .Unknown => "exit ?".clone(),
+    }
+    let timed = if out.timed_out { " timeout" } else { "" }
+    let text = "${out.stdout}${out.stderr}\n[${code}${timed}]"
+    hemo.core.ToolCallResult { output: clip(text, MAX_OUTPUT), is_error: failed || out.timed_out }
+}
+
+/// Run one built-in tool by name. Errors are returned as tool results (`is_error`).
+pub fn run(name: str, args_json: str, cwd: str, env: Vec<str>) -> hemo.core.ToolCallResult
+    needs { std.sys.Fs, std.sys.Process } {
+    match name {
+        "read" => read_tool(args_json, cwd),
+        "write" => write_tool(args_json, cwd),
+        "edit" => edit_tool(args_json, cwd),
+        "bash" => bash_tool(args_json, cwd, env),
+        _ => err("herramienta desconocida: ${name}"),
+    }
+}
+
+test "specs exposes four tools with explicit replay policies" {
+    let ss = specs()
+    assert ss.len() == 4
+    let read = ss.get(0) ?? fail std.NotFound {}
+    assert read.name == "read" && read.replay is .Safe
+    let bash = ss.get(3) ?? fail std.NotFound {}
+    assert bash.name == "bash" && bash.replay is .UnsafeOnce
+}
+
+test "read and write round-trip in MemFs" {
+    provide { std.sys.MemFs } {
+        let w = write_tool(r#"{"path":"notas/a.txt","content":"hola mundo"}"#, "/work")
+        assert !w.is_error
+        let r = read_tool(r#"{"path":"notas/a.txt"}"#, "/work")
+        assert !r.is_error
+        assert r.output == "hola mundo"
+        let e = edit_tool(r#"{"path":"notas/a.txt","old":"mundo","new":"hemo"}"#, "/work")
+        assert !e.is_error
+        let r2 = read_tool(r#"{"path":"notas/a.txt"}"#, "/work")
+        assert r2.output == "hola hemo"
+    }
+}
+
+test "missing args are reported as tool errors" {
+    provide { std.sys.MemFs } {
+        let r = read_tool("{}", "/work")
+        assert r.is_error
+        let e = edit_tool(r#"{"path":"a.txt","old":"x","new":"y"}"#, "/work")
+        assert e.is_error
+    }
+}

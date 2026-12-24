@@ -1,0 +1,849 @@
+namespace hemo.tui
+
+// ---------------------------------------------------------------------------
+// Worker protocol
+// ---------------------------------------------------------------------------
+
+pub enum WorkerCmd {
+    Submit { text: str },
+    Steer { text: str },
+    Approval { call_id: str, allow: bool },
+    SetMode { mode: u8 },
+    NewSession,
+    Abort,
+    Shutdown,
+}
+
+pub enum Msg {
+    TurnStarted { turn: u32 },
+    StreamFlush { text: str, reasoning: str },
+    ToolStart { call_id: str, name: str, summary: str },
+    ToolEnd { call_id: str, output: str, is_error: bool, duration_ms: u64 },
+    ApprovalNeeded { call_id: str, name: str, args_json: str },
+    TurnEnded { turn: u32, reason_code: u8, denied: u32, prompt_tokens: u64, completion_tokens: u64, total_tokens: u64 },
+    WorkerError { message: str },
+    Aborted,
+    SessionReset { short_id: str, model: str },
+    ApproveYes,
+    ApproveNo,
+    ToggleTool { idx: u64 },
+    RunCmd { id: u32 },
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum OverlayKind {
+    Closed,
+    Palette,
+    Help,
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum BlockKind {
+    User,
+    Assistant,
+    Reasoning,
+    Tool,
+    Error,
+}
+
+pub struct Approval {
+    pub call_id: str,
+    pub name: str,
+    pub args_json: str,
+}
+
+pub struct Block {
+    pub kind: BlockKind,
+    pub call_id: str,
+    pub title: str,
+    pub text: str,
+    pub meta: str,
+    pub is_error: bool,
+    pub streaming: bool,
+    pub expanded: bool,
+    pub duration_ms: u64,
+    pub measured_h: i64,
+    pub measured_w: u16,
+}
+
+pub struct AppState {
+    pub model: str,
+    pub session_short: str,
+    pub mode: u8,
+    pub busy: bool,
+    pub turn: u32,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub denied: u32,
+    pub blocks: Vec<Block>,
+    pub list: tui.VList,
+    pub composer: tui.TextInputState,
+    pub palette_query: tui.TextInputState,
+    pub palette_sel: u64,
+    pub overlay: OverlayKind,
+    pub approval: Option<Approval>,
+    pub expanded: Option<u64>,
+    pub toast: str,
+    pub toast_kind: u8,
+    pub viewport_w: u16,
+    pub viewport_h: u16,
+    pub transcript_h: i64,
+    pub steer_count: u32,
+    pub outbox: Vec<WorkerCmd>,
+    pub light: bool,
+}
+
+pub fn AppState.new(move model: str, move short_id: str, mode: u8, light: bool) -> AppState {
+    let st = AppState {
+        model: model,
+        session_short: short_id,
+        mode: mode,
+        busy: false,
+        turn: 0u32,
+        prompt_tokens: 0u64,
+        completion_tokens: 0u64,
+        total_tokens: 0u64,
+        denied: 0u32,
+        blocks: [],
+        list: tui.VList.new(64u64),
+        composer: tui.TextInputState.multiline(),
+        palette_query: tui.TextInputState.single_line(),
+        palette_sel: 0u64,
+        overlay: .Closed,
+        approval: Option.None,
+        expanded: Option.None,
+        toast: "",
+        toast_kind: 0u8,
+        viewport_w: 80u16,
+        viewport_h: 24u16,
+        transcript_h: 16i64,
+        steer_count: 0u32,
+        outbox: [],
+        light: light,
+    }
+    st.list.set_follow_tail(true, 16i64)
+    st
+}
+
+pub fn mode_from_u8(m: u8) -> hemo.core.PermissionMode {
+    match m {
+        1u8 => .ReadOnly,
+        2u8 => .Autonomous,
+        _ => .Ask,
+    }
+}
+
+pub fn mode_to_u8(m: hemo.core.PermissionMode) -> u8 {
+    match m {
+        .ReadOnly => 1u8,
+        .Autonomous => 2u8,
+        .Ask => 0u8,
+    }
+}
+
+pub fn mode_label(m: u8) -> str {
+    match m {
+        1u8 => "read-only".clone(),
+        2u8 => "autonomous".clone(),
+        _ => "ask".clone(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout helpers
+// ---------------------------------------------------------------------------
+
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max {
+        s.clone()
+    } else {
+        let b = s.floor_char_boundary(max)
+        "${s[0..b]}…"
+    }
+}
+
+fn wrapped_lines(text: str, max_cols: u64) -> u64 {
+    let w = if max_cols == 0u64 { 1u64 } else { max_cols }
+    if text.len() == 0u64 {
+        return 1u64
+    }
+    let n: u64 = 0u64
+    let at: u64 = 0u64
+    let len = text.len()
+    while at < len {
+        let br = ui.tokens.wrap_break(text, at, len, w)
+        n += 1u64
+        if br.next <= at {
+            break ()
+        }
+        at = br.next
+    }
+    if n == 0u64 { 1u64 } else { n }
+}
+
+pub fn inner_width(s: AppState) -> u64 {
+    if s.viewport_w > 4u16 {
+        s.viewport_w.to_u64() - 4u64
+    } else {
+        1u64
+    }
+}
+
+pub fn measure_block(b: Block, inner_w: u64) -> i64 {
+    let w = if inner_w == 0u64 { 1u64 } else { inner_w }
+    let lines: u64 = match b.kind {
+        .User => 1u64 + wrapped_lines(b.text, if w > 2u64 { w - 2u64 } else { 1u64 }),
+        .Assistant => wrapped_lines(b.text, w) + 1u64,
+        .Reasoning => if b.expanded { 1u64 + wrapped_lines(b.text, w) + 1u64 } else { 2u64 },
+        .Tool => if b.expanded {
+            let w2 = if w > 2u64 { w - 2u64 } else { 1u64 }
+            let m = if b.meta.len() > 0u64 { wrapped_lines(b.meta, w2) } else { 0u64 }
+            1u64 + m + wrapped_lines(b.text, w2) + 1u64
+        } else {
+            2u64
+        },
+        .Error => wrapped_lines(b.text, w) + 1u64,
+    }
+    lines.to_i64()
+}
+
+pub fn sync_row(mut s: AppState, row: u64) {
+    if row >= s.blocks.len() {
+        return
+    }
+    let w = inner_width(s)
+    let b = s.blocks.get_cloned(row) ?? Block {
+        kind: .User, call_id: "", title: "", text: "", meta: "", is_error: false,
+        streaming: false, expanded: false, duration_ms: 0u64, measured_h: 1i64, measured_w: 0u16,
+    }
+    let h = measure_block(b, w)
+    s.blocks[row].measured_h = h
+    s.blocks[row].measured_w = s.viewport_w
+    let _ = s.list.set_height(row, h)
+}
+
+pub fn sync_all(mut s: AppState) {
+    for i in 0..s.blocks.len() {
+        sync_row(mut s, i)
+    }
+}
+
+fn push_block(mut s: AppState, move b: Block) -> u64 {
+    let idx = s.blocks.len()
+    s.blocks.push(b)
+    let _ = s.list.push(1i64)
+    sync_row(mut s, idx)
+    idx
+}
+
+fn append_stream(mut s: AppState, kind: BlockKind, move text: str) {
+    let n = s.blocks.len()
+    if n > 0u64 {
+        let last_i = n - 1u64
+        if s.blocks[last_i].kind == kind && s.blocks[last_i].streaming {
+            s.blocks[last_i].text.push(text)
+            sync_row(mut s, last_i)
+            return
+        }
+    }
+    let _ = push_block(mut s, Block {
+        kind: kind,
+        call_id: "",
+        title: "",
+        text: text,
+        meta: "",
+        is_error: false,
+        streaming: true,
+        expanded: false,
+        duration_ms: 0u64,
+        measured_h: 2i64,
+        measured_w: s.viewport_w,
+    })
+}
+
+fn finalize_streaming(mut s: AppState) {
+    for i in 0..s.blocks.len() {
+        if s.blocks[i].streaming {
+            s.blocks[i].streaming = false
+        }
+    }
+}
+
+fn update_tool(mut s: AppState, call_id: str, move output: str, is_error: bool, duration_ms: u64) {
+    let i = s.blocks.len()
+    while i > 0u64 {
+        i -= 1u64
+        if s.blocks[i].kind == .Tool && s.blocks[i].call_id == call_id {
+            s.blocks[i].text = output
+            s.blocks[i].is_error = is_error
+            s.blocks[i].duration_ms = duration_ms
+            s.blocks[i].streaming = false
+            sync_row(mut s, i)
+            return
+        }
+    }
+}
+
+fn toggle_expanded(mut s: AppState, idx: u64) {
+    if idx >= s.blocks.len() {
+        return
+    }
+    let k = s.blocks[idx].kind
+    if k != .Tool && k != .Reasoning {
+        return
+    }
+    s.blocks[idx].expanded = !s.blocks[idx].expanded
+    if s.blocks[idx].expanded {
+        s.expanded = Option.Some(idx)
+    } else {
+        s.expanded = Option.None
+    }
+    sync_row(mut s, idx)
+}
+
+fn approve(mut s: AppState, allow: bool) {
+    let cid = match s.approval {
+        .Some(a) => a.call_id.clone(),
+        .None => "".clone(),
+    }
+    if cid.len() == 0u64 {
+        return
+    }
+    s.outbox.push(WorkerCmd.Approval { call_id: cid, allow: allow })
+    s.approval = Option.None
+    if !allow {
+        s.toast = "herramienta denegada".clone()
+        s.toast_kind = 2u8
+    }
+}
+
+fn set_mode(mut s: AppState, m: u8) {
+    s.mode = m
+    s.outbox.push(WorkerCmd.SetMode { mode: m })
+    s.toast = "modo ${mode_label(m)}".clone()
+    s.toast_kind = if m == 2u8 { 2u8 } else { 1u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Palette
+// ---------------------------------------------------------------------------
+
+pub fn palette_title(id: u64) -> str {
+    match id {
+        1u64 => "/new".clone(),
+        2u64 => "/read-only".clone(),
+        3u64 => "/ask".clone(),
+        4u64 => "/autonomous".clone(),
+        5u64 => "/help".clone(),
+        6u64 => "/quit".clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn palette_hint(id: u64) -> str {
+    match id {
+        1u64 => "nueva sesión".clone(),
+        2u64 => "solo herramientas de lectura".clone(),
+        3u64 => "preguntar antes de write/edit/bash".clone(),
+        4u64 => "aprobar todo automáticamente".clone(),
+        5u64 => "atajos y ayuda".clone(),
+        6u64 => "salir de hemo".clone(),
+        _ => "".clone(),
+    }
+}
+
+pub fn palette_hits(q: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in 1u64..=6u64 {
+        if q.len() == 0u64 || palette_title(id).contains(q) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+fn run_palette_cmd(mut s: AppState, id: u64) -> tui.Action {
+    match id {
+        1u64 => {
+            s.outbox.push(WorkerCmd.NewSession)
+            .Redraw
+        }
+        2u64 => {
+            set_mode(mut s, 1u8)
+            .Redraw
+        }
+        3u64 => {
+            set_mode(mut s, 0u8)
+            .Redraw
+        }
+        4u64 => {
+            set_mode(mut s, 2u8)
+            .Redraw
+        }
+        5u64 => {
+            s.overlay = .Help
+            .Redraw
+        }
+        6u64 => .Quit,
+        _ => .Redraw,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
+    match move msg {
+        .TurnStarted { turn } => {
+            s.turn = turn
+            s.busy = true
+            s.toast = ""
+            .Redraw
+        }
+        .StreamFlush { text, reasoning } => {
+            if reasoning.len() > 0u64 {
+                append_stream(mut s, .Reasoning, reasoning)
+            }
+            if text.len() > 0u64 {
+                append_stream(mut s, .Assistant, text)
+            }
+            .Redraw
+        }
+        .ToolStart { call_id, name, summary } => {
+            finalize_streaming(mut s)
+            push_block(mut s, Block {
+                kind: .Tool,
+                call_id: call_id,
+                title: name,
+                text: "",
+                meta: summary,
+                is_error: false,
+                streaming: true,
+                expanded: false,
+                duration_ms: 0u64,
+                measured_h: 2i64,
+                measured_w: s.viewport_w,
+            })
+            .Redraw
+        }
+        .ToolEnd { call_id, output, is_error, duration_ms } => {
+            update_tool(mut s, call_id, output, is_error, duration_ms)
+            .Redraw
+        }
+        .ApprovalNeeded { call_id, name, args_json } => {
+            s.approval = Option.Some(Approval { call_id: call_id, name: name, args_json: args_json })
+            .Redraw
+        }
+        .TurnEnded { turn, reason_code, denied, prompt_tokens, completion_tokens, total_tokens } => {
+            s.busy = false
+            s.turn = turn
+            s.denied = denied
+            s.prompt_tokens = prompt_tokens
+            s.completion_tokens = completion_tokens
+            s.total_tokens = total_tokens
+            s.steer_count = 0u32
+            finalize_streaming(mut s)
+            if reason_code == 4u8 {
+                s.toast = "límite de vueltas alcanzado".clone()
+                s.toast_kind = 2u8
+            }
+            .Redraw
+        }
+        .WorkerError { message } => {
+            s.busy = false
+            finalize_streaming(mut s)
+            push_block(mut s, Block {
+                kind: .Error,
+                call_id: "",
+                title: "",
+                text: message,
+                meta: "",
+                is_error: true,
+                streaming: false,
+                expanded: false,
+                duration_ms: 0u64,
+                measured_h: 2i64,
+                measured_w: s.viewport_w,
+            })
+            s.toast = "error en el turno".clone()
+            s.toast_kind = 3u8
+            .Redraw
+        }
+        .Aborted => {
+            s.busy = false
+            finalize_streaming(mut s)
+            s.toast = "turno abortado".clone()
+            s.toast_kind = 2u8
+            .Redraw
+        }
+        .SessionReset { short_id, model } => {
+            s.session_short = short_id
+            s.model = model
+            s.blocks = []
+            s.list = tui.VList.new(64u64)
+            s.approval = Option.None
+            s.expanded = Option.None
+            s.busy = false
+            s.turn = 0u32
+            s.prompt_tokens = 0u64
+            s.completion_tokens = 0u64
+            s.total_tokens = 0u64
+            s.denied = 0u32
+            s.steer_count = 0u32
+            s.toast = "nueva sesión".clone()
+            s.toast_kind = 1u8
+            .Redraw
+        }
+        .ApproveYes => {
+            approve(mut s, true)
+            .Redraw
+        }
+        .ApproveNo => {
+            approve(mut s, false)
+            .Redraw
+        }
+        .ToggleTool { idx } => {
+            toggle_expanded(mut s, idx)
+            .Redraw
+        }
+        .RunCmd { id } => run_palette_cmd(mut s, id.to_u64()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+fn page_rows(s: AppState) -> i64 {
+    let h = s.transcript_h
+    if h > 4i64 { h / 2i64 } else { 1i64 }
+}
+
+fn submit(mut s: AppState) {
+    let raw = s.composer.text()
+    let text = raw.trim()
+    if text.len() == 0u64 {
+        return
+    }
+    let body = text.clone()
+    s.composer.clear()
+    s.toast = ""
+    if s.busy {
+        s.outbox.push(WorkerCmd.Steer { text: body })
+        s.steer_count += 1u32
+        return
+    }
+    s.outbox.push(WorkerCmd.Submit { text: body.clone() })
+    push_block(mut s, Block {
+        kind: .User,
+        call_id: "",
+        title: "",
+        text: body,
+        meta: "",
+        is_error: false,
+        streaming: false,
+        expanded: false,
+        duration_ms: 0u64,
+        measured_h: 2i64,
+        measured_w: s.viewport_w,
+    })
+    s.busy = true
+    s.list.set_follow_tail(true, s.transcript_h)
+}
+
+fn palette_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        s.overlay = .Closed
+        return .Redraw
+    }
+    let hits = palette_hits(s.palette_query.text())
+    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+        if s.palette_sel > 0u64 {
+            s.palette_sel -= 1u64
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+        if s.palette_sel + 1u64 < hits.len() {
+            s.palette_sel += 1u64
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        if s.palette_sel < hits.len() {
+            if hits.get_cloned(s.palette_sel) is .Some(id) {
+                s.overlay = .Closed
+                return run_palette_cmd(mut s, id)
+            }
+        }
+        s.overlay = .Closed
+        return .Redraw
+    }
+    if ev is terminal.Event.Key { code, mods, kind } {
+        let act = s.palette_query.handle_key(tui.KeyEvent { code: code, mods: mods, kind: kind })
+        match act {
+            .Changed => {
+                s.palette_sel = 0u64
+                return .Redraw
+            }
+            .Cancel => {
+                s.overlay = .Closed
+                return .Redraw
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+pub fn on_event(mut s: AppState, ev: terminal.Event, raw: [u8]) -> tui.Action {
+    let _ = raw
+    // 1. Approval modal
+    if s.approval is .Some(_) {
+        if tui.matches_chord(tui.chord('a', 0), ev) || tui.matches_chord(tui.chord('A', 0), ev)
+            || tui.matches_chord(tui.chord('y', 0), ev) || tui.matches_chord(tui.chord('Y', 0), ev)
+            || tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            approve(mut s, true)
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord('d', 0), ev) || tui.matches_chord(tui.chord('n', 0), ev)
+            || tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+            approve(mut s, false)
+            return .Redraw
+        }
+        return .None
+    }
+    // 2. Overlays
+    if s.overlay is .Palette {
+        return palette_key(mut s, ev)
+    }
+    if s.overlay is .Help {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+            || tui.matches_chord(tui.chord('q', 0), ev)
+            || tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            s.overlay = .Closed
+            return .Redraw
+        }
+        return .None
+    }
+    // 3. Global chords
+    if tui.matches_chord(tui.chord('c', terminal.MOD_CTRL), ev) {
+        if s.busy {
+            s.outbox.push(WorkerCmd.Abort)
+            s.toast = "abortando…".clone()
+            s.toast_kind = 2u8
+            return .Redraw
+        }
+        return .Quit
+    }
+    if tui.matches_chord(tui.chord('p', terminal.MOD_CTRL), ev) {
+        s.overlay = .Palette
+        s.palette_query.clear()
+        s.palette_sel = 0u64
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('o', terminal.MOD_CTRL), ev) {
+        let i = s.blocks.len()
+        while i > 0u64 {
+            i -= 1u64
+            let k = s.blocks[i].kind
+            if k == .Tool || k == .Reasoning {
+                toggle_expanded(mut s, i)
+                break ()
+            }
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        if s.busy {
+            s.outbox.push(WorkerCmd.Abort)
+            s.toast = "abortando…".clone()
+            s.toast_kind = 2u8
+            return .Redraw
+        }
+        if !s.composer.is_empty() {
+            s.composer.clear()
+            return .Redraw
+        }
+        return .None
+    }
+    // 4. Scrolling
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+        s.list.scroll_by(-page_rows(s), s.transcript_h)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+        s.list.scroll_by(page_rows(s), s.transcript_h)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_END, terminal.MOD_CTRL), ev) {
+        s.list.set_follow_tail(true, s.transcript_h)
+        return .Redraw
+    }
+    // 5. Composer keys
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, terminal.MOD_ALT), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_ENTER, terminal.MOD_SHIFT), ev) {
+        let _ = s.composer.insert("\n")
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        submit(mut s)
+        return .Redraw
+    }
+    if ev is terminal.Event.Key { code, mods, kind } {
+        let act = s.composer.handle_key(tui.KeyEvent { code: code, mods: mods, kind: kind })
+        match act {
+            .Changed => return .Redraw,
+            .Submit => {
+                submit(mut s)
+                return .Redraw
+            }
+            .Cancel => {
+                s.composer.clear()
+                return .Redraw
+            }
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Headless tests
+// ---------------------------------------------------------------------------
+
+test "welcome screen shows brand, model and hints at several sizes" {
+    for size in [(40u16, 12u16), (80u16, 24u16), (160u16, 50u16)] {
+        let s = AppState.new("deepseek-v4.1-flash", "a1b2c3d4", 0u8, false)
+        let app = tui.TestApp.new<Msg>(size.0, size.1)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("hemo")
+        assert app.contains("deepseek")
+        if size.0 >= 80u16 {
+            assert app.contains("Ctrl+P")
+        }
+    }
+}
+
+test "streaming deltas build reasoning and assistant blocks and follow the tail" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    app.draw { mut v => draw(mut s, mut v) }
+    s = AppState.new("m", "sid", 0u8, false)
+    // simulate via update
+    s.viewport_w = 80u16
+    s.transcript_h = 19i64
+    s.busy = true
+    s.blocks.push(Block { kind: .User, call_id: "", title: "", text: "hola", meta: "", is_error: false, streaming: false, expanded: false, duration_ms: 0u64, measured_h: 2i64, measured_w: 80u16 })
+    let _ = s.list.push(2i64)
+    update(mut s, Msg.StreamFlush { text: "".clone(), reasoning: "pienso ".clone() })
+    update(mut s, Msg.StreamFlush { text: "".clone(), reasoning: "más".clone() })
+    update(mut s, Msg.StreamFlush { text: "Hola ".clone(), reasoning: "".clone() })
+    update(mut s, Msg.StreamFlush { text: "mundo".clone(), reasoning: "".clone() })
+    assert s.blocks.len() == 3
+    assert s.blocks[1].kind == .Reasoning && s.blocks[1].text == "pienso más"
+    assert s.blocks[2].kind == .Assistant && s.blocks[2].text == "Hola mundo"
+    assert s.list.is_following_tail()
+    let app2 = tui.TestApp.new<Msg>(80u16, 24u16)
+    app2.draw { mut v => draw(mut s, mut v) }
+    assert app2.contains("hola")
+    assert app2.contains("pensamiento")
+    assert app2.contains("Hola mundo")
+}
+
+test "tool start/end updates the same block and keeps collapsed height" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    update(mut s, Msg.ToolStart { call_id: "c1".clone(), name: "bash".clone(), summary: "echo hola".clone() })
+    update(mut s, Msg.ToolEnd { call_id: "c1".clone(), output: "hola\n".clone(), is_error: false, duration_ms: 12u64 })
+    assert s.blocks.len() == 1
+    assert s.blocks[0].kind == .Tool
+    assert s.blocks[0].text == "hola\n"
+    assert s.blocks[0].duration_ms == 12u64
+    assert !s.blocks[0].streaming
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("bash")
+    assert app.contains("12ms")
+    // expanded shows output
+    update(mut s, Msg.ToggleTool { idx: 0u64 })
+    assert s.blocks[0].expanded
+    let app2 = tui.TestApp.new<Msg>(80u16, 24u16)
+    app2.draw { mut v => draw(mut s, mut v) }
+    assert app2.contains("hola")
+}
+
+test "approval modal captures keys and emits Approval command" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    update(mut s, Msg.ApprovalNeeded { call_id: "c9".clone(), name: "bash".clone(), args_json: "{\"command\":\"ls\"}".clone() })
+    let app = tui.TestApp.new<Msg>(100u16, 30u16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Aprobar bash")
+    assert app.contains("Aprobar")
+    assert app.contains("Denegar")
+    let ev = terminal.Event.Key { code: 'a', mods: 0u8, kind: terminal.KEY_PRESS }
+    let act = on_event(mut s, ev, b"")
+    assert act is .Redraw
+    assert s.outbox.len() == 1
+    match s.outbox.get_cloned(0) ?? WorkerCmd.Shutdown {
+        .Approval { call_id, allow } => {
+            assert call_id == "c9"
+            assert allow
+        }
+        _ => fail std.NotFound {}
+    }
+    assert s.approval is .None
+}
+
+test "palette filters commands, runs mode change and quit" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    let ev_p = terminal.Event.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert on_event(mut s, ev_p, b"") is .Redraw
+    assert s.overlay is .Palette
+    let _ = s.palette_query.insert("auto")
+    let hits = palette_hits(s.palette_query.text())
+    assert hits.len() == 1
+    let ev_enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_event(mut s, ev_enter, b"") is .Redraw
+    assert s.mode == 2u8
+    assert s.overlay is .Closed
+    assert s.outbox.len() == 1
+    assert on_event(mut s, ev_p, b"") is .Redraw
+    let _ = s.palette_query.insert("quit")
+    assert on_event(mut s, ev_enter, b"") is .Quit
+}
+
+test "typing, submit, steer and abort keys drive the outbox" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    for ch in ["h", "i", " ", "h", "e", "m", "o"] {
+        let e = terminal.Event.Key { code: ch.byte(0).to_u32(), mods: 0u8, kind: terminal.KEY_PRESS }
+        let _ = on_event(mut s, e, b"")
+    }
+    assert s.composer.text() == "hi hemo"
+    let enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut s, enter, b"")
+    assert s.composer.is_empty()
+    assert s.busy
+    assert s.outbox.len() == 1
+    match s.outbox.get_cloned(0) ?? WorkerCmd.Shutdown {
+        .Submit { text } => assert text == "hi hemo",
+        _ => fail std.NotFound {}
+    }
+    // steer while busy
+    let _ = s.composer.insert("espera")
+    let _ = on_event(mut s, enter, b"")
+    assert s.steer_count == 1u32
+    // Esc aborts while busy
+    let esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut s, esc, b"")
+    assert s.outbox.len() == 3
+}
+
+test "ctrl+c quits only when idle" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    let cc = terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    assert on_event(mut s, cc, b"") is .Quit
+    s.busy = true
+    assert on_event(mut s, cc, b"") is .Redraw
+}

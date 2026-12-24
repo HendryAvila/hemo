@@ -1,0 +1,366 @@
+namespace hemo.provider
+
+@derive(Copy, Eq, std.Show)
+pub enum Error {
+    BadStatus(u16),
+}
+
+@derive(std.Json)
+struct WireToolCallFunction {
+    name: str,
+    arguments: str,
+}
+
+@derive(std.Json)
+struct WireToolCall {
+    id: str,
+    @std.Json(rename: "type") kind: str,
+    function: WireToolCallFunction,
+}
+
+@derive(std.Json)
+struct WireMessage {
+    role: str,
+    content: str,
+    @std.Json(omit_empty: true) tool_calls: Vec<WireToolCall> = [],
+    @std.Json(omit_empty: true) tool_call_id: Option<str> = Option.None,
+}
+
+@derive(std.Json)
+struct WireFunction {
+    name: str,
+    description: str,
+    parameters: std.json.Value,
+}
+
+@derive(std.Json)
+struct WireTool {
+    @std.Json(rename: "type") kind: str,
+    function: WireFunction,
+}
+
+@derive(std.Json)
+struct StreamOptions {
+    include_usage: bool,
+}
+
+@derive(std.Json)
+struct ChatBody {
+    model: str,
+    messages: Vec<WireMessage>,
+    stream: bool,
+    stream_options: StreamOptions,
+    @std.Json(omit_empty: true) tools: Vec<WireTool> = [],
+    @std.Json(omit_empty: true) tool_choice: Option<str> = Option.None,
+}
+
+@derive(std.Json, std.Default)
+struct ChunkUsage {
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+}
+
+@derive(std.Json, std.Default)
+struct ChunkFunctionDelta {
+    name: Option<str> = Option.None,
+    arguments: Option<str> = Option.None,
+}
+
+@derive(std.Json, std.Default)
+struct ChunkToolCallDelta {
+    index: u64 = 0,
+    id: Option<str> = Option.None,
+    function: ChunkFunctionDelta = ChunkFunctionDelta { name: Option.None, arguments: Option.None },
+}
+
+@derive(std.Json, std.Default)
+struct ChunkDelta {
+    content: Option<str> = Option.None,
+    reasoning_content: Option<str> = Option.None,
+    tool_calls: Vec<ChunkToolCallDelta> = [],
+}
+
+@derive(std.Json, std.Default)
+struct ChunkChoice {
+    delta: ChunkDelta = ChunkDelta { content: Option.None, reasoning_content: Option.None, tool_calls: [] },
+    finish_reason: Option<str> = Option.None,
+}
+
+@derive(std.Json, std.Default)
+struct Chunk {
+    choices: Vec<ChunkChoice> = [],
+    usage: Option<ChunkUsage> = Option.None,
+}
+
+/// Decode one OpenAI-compatible streaming chunk (`data:` payload) into model events.
+pub fn parse_chunk(data: str) -> Vec<hemo.core.ModelEvent> fails { std.json.Bad } {
+    let out: Vec<hemo.core.ModelEvent> = []
+    let chunk: Chunk = std.json.decode<Chunk>(data)?
+    for i in 0..chunk.choices.len() {
+        if chunk.choices.get_cloned(i) is .Some(choice) {
+            if choice.delta.reasoning_content is .Some(r) {
+                out.push(hemo.core.ModelEvent.ReasoningDelta(r))
+            }
+            if choice.delta.content is .Some(t) {
+                out.push(hemo.core.ModelEvent.TextDelta(t))
+            }
+            for j in 0..choice.delta.tool_calls.len() {
+                if choice.delta.tool_calls.get_cloned(j) is .Some(tc) {
+                    let id = match tc.id { .Some(v) => v, .None => "" }
+                    let name = match tc.function.name { .Some(v) => v, .None => "" }
+                    let args_chunk = match tc.function.arguments { .Some(v) => v, .None => "" }
+                    out.push(hemo.core.ModelEvent.ToolCallDelta {
+                        index: tc.index.to_u32(),
+                        id: id,
+                        name: name,
+                        args_chunk: args_chunk,
+                    })
+                }
+            }
+            if choice.finish_reason is .Some(fr) {
+                out.push(hemo.core.ModelEvent.Finish(hemo.core.FinishReason.from_wire(fr)))
+            }
+        }
+    }
+    if chunk.usage is .Some(u) {
+        out.push(hemo.core.ModelEvent.Usage(hemo.core.Usage {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total_tokens,
+        }))
+    }
+    out
+}
+
+/// Build the chat-completions URL from a base URL like `https://opencode.ai/zen/go/v1`.
+pub fn endpoint(base_url: str) -> str {
+    if base_url.ends_with("/") {
+        "${base_url}chat/completions"
+    } else {
+        "${base_url}/chat/completions"
+    }
+}
+
+/// A pull-based streaming chat completion turn. Linear: always close it.
+pub linear struct ChatStream {
+    stream: http.HttpStream,
+    parser: http.SseParser,
+    cancel: std.tasks.CancelToken,
+    status: u64,
+    done: bool,
+    err_body: str,
+}
+
+/// Open one streaming chat-completions turn. Returns the stream without reading the body
+/// (a non-200 response body is read into `error_body`).
+pub fn open_stream(
+    base_url: str,
+    api_key: str,
+    session_id: str,
+    model: str,
+    messages: Vec<hemo.core.Message>,
+    tools: Vec<hemo.core.ToolSpec>,
+    allow_local: bool,
+    cancel: std.tasks.CancelToken,
+) -> ChatStream
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+    fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    let wire: Vec<WireMessage> = []
+    for i in 0..messages.len() {
+        if messages.get_cloned(i) is .Some(m) {
+            let calls: Vec<WireToolCall> = []
+            for j in 0..m.tool_calls.len() {
+                if m.tool_calls.get_cloned(j) is .Some(c) {
+                    calls.push(WireToolCall {
+                        id: c.id.clone(),
+                        kind: "function".clone(),
+                        function: WireToolCallFunction { name: c.name.clone(), arguments: c.args_json.clone() },
+                    })
+                }
+            }
+            let call_id: Option<str> = if m.role is .Tool { Option.Some(m.tool_call_id.clone()) } else { Option.None }
+            wire.push(WireMessage {
+                role: m.role.as_str(),
+                content: m.content.clone(),
+                tool_calls: calls,
+                tool_call_id: call_id,
+            })
+        }
+    }
+    let wire_tools: Vec<WireTool> = []
+    for i in 0..tools.len() {
+        if tools.get_cloned(i) is .Some(spec) {
+            let schema = std.json.Value.parse(spec.parameters_json)?
+            wire_tools.push(WireTool {
+                kind: "function".clone(),
+                function: WireFunction { name: spec.name.clone(), description: spec.description.clone(), parameters: schema },
+            })
+        }
+    }
+    let has_tools = wire_tools.len() > 0
+    let body = ChatBody {
+        model: model.clone(),
+        messages: wire,
+        stream: true,
+        stream_options: StreamOptions { include_usage: true },
+        tools: wire_tools,
+        tool_choice: if has_tools { Option.Some("auto".clone()) } else { Option.None },
+    }
+    let base = http.ClientRequest.post(endpoint(base_url))
+        .with_header("Content-Type", "application/json")?
+        .with_header("User-Agent", "hemo/0.1.0")?
+        .with_bearer(api_key)?
+        .with_json<ChatBody>(body)
+    let req = if base_url.contains("opencode.ai/") {
+        base.with_header("x-opencode-session", session_id)?
+    } else {
+        base
+    }
+    let cfg = http.StreamConfig { allow_http: allow_local, allow_private_ips: allow_local }
+    let stream = http.HttpStream.open_with_cancel(req, cfg, cancel)?
+    let status = stream.status().to_u64()
+    let err_body = if status != 200 { stream.read_all_text() ?? "" } else { "" }
+    ChatStream {
+        stream: stream,
+        parser: http.SseParser.new(),
+        cancel: cancel,
+        status: status,
+        done: false,
+        err_body: err_body,
+    }
+}
+
+pub fn ChatStream.status(s: ChatStream) -> u64 {
+    s.status
+}
+
+pub fn ChatStream.error_body(s: ChatStream) -> str {
+    s.err_body.clone()
+}
+
+/// Pull the next non-empty batch of model events. Returns None at `[DONE]`, EOF or on a
+/// non-200 response (check `status` and `error_body`).
+pub fn ChatStream.next_batch(mut s: ChatStream) -> Option<Vec<hemo.core.ModelEvent>>
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { http.ClientError, std.json.Bad } {
+    if s.status != 200 || s.done {
+        return Option.None
+    }
+    loop {
+        let .Some(ev) = s.stream.next_sse_with_cancel(mut s.parser, s.cancel)? else {
+            s.done = true
+            return Option.None
+        }
+        if ev.data == "[DONE]" {
+            s.done = true
+            return Option.None
+        }
+        let events = parse_chunk(ev.data)?
+        if events.len() > 0 {
+            return Option.Some(events)
+        }
+    }
+}
+
+pub fn ChatStream.abort(mut s: ChatStream) needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    s.done = true
+    s.stream.abort()
+}
+
+pub fn ChatStream.close(move s: ChatStream)
+    needs { http.Tls, std.sys.Net, std.sys.Poll } {
+    let ChatStream { stream, parser: _, cancel: _, status: _, done: _, err_body: _ } = move s
+    http.HttpStream.close(move stream)
+}
+
+test "content and reasoning deltas are parsed in order" {
+    let events = parse_chunk(
+        r#"{"id":"x","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"logprobs":null,"delta":{"role":"assistant"}}]}"#,
+    )?
+    assert events.len() == 0
+    let events2 = parse_chunk(
+        r#"{"id":"x","choices":[{"index":0,"delta":{"reasoning_content":"pienso","content":"Hola"},"finish_reason":null}]}"#,
+    )?
+    assert events2.len() == 2
+    assert events2[0] is .ReasoningDelta(r) && r == "pienso"
+    assert events2[1] is .TextDelta(t) && t == "Hola"
+}
+
+test "finish_reason stop and usage are parsed" {
+    let events = parse_chunk(
+        r#"{"id":"x","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+    )?
+    assert events.len() == 1
+    assert events[0] is .Finish(f) && f is .Stop
+    let events2 = parse_chunk(
+        r#"{"id":"x","choices":[],"usage":{"prompt_tokens":36,"completion_tokens":10,"total_tokens":46}}"#,
+    )?
+    assert events2.len() == 1
+    assert events2[0] is .Usage(u) && u.total_tokens == 46
+}
+
+test "tool call deltas are parsed with index, id, name and argument chunk" {
+    let events = parse_chunk(
+        r#"{"id":"x","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":""}}]},"finish_reason":null}]}"#,
+    )?
+    assert events.len() == 1
+    match events[0] {
+        .ToolCallDelta { index, id, name, args_chunk } => {
+            assert index == 0
+            assert id == "call_1"
+            assert name == "read"
+            assert args_chunk == ""
+        }
+        _ => fail std.NotFound {}
+    }
+    let events2 = parse_chunk(
+        r#"{"id":"x","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"a.txt\"}"}}]},"finish_reason":null}]}"#,
+    )?
+    match events2[0] {
+        .ToolCallDelta { index: _, id, name, args_chunk } => {
+            assert id == ""
+            assert name == ""
+            assert args_chunk == "{\"path\":\"a.txt\"}"
+        }
+        _ => fail std.NotFound {}
+    }
+}
+
+test "endpoint joins base url" {
+    assert endpoint("https://opencode.ai/zen/go/v1") == "https://opencode.ai/zen/go/v1/chat/completions"
+    assert endpoint("http://127.0.0.1:11434/v1/") == "http://127.0.0.1:11434/v1/chat/completions"
+}
+
+test "request body omits tool fields when there are no tools" {
+    let body = ChatBody {
+        model: "m".clone(),
+        messages: [],
+        stream: true,
+        stream_options: StreamOptions { include_usage: true },
+        tools: [],
+        tool_choice: Option.None,
+    }
+    let text = std.json.encode<ChatBody>(body)
+    assert text.contains("\"stream\":true")
+    assert !text.contains("\"tools\"")
+    assert !text.contains("\"tool_choice\"")
+}
+
+test "request body includes tools and tool_choice when tools are present" {
+    let schema = std.json.Value.parse(r#"{"type":"object","properties":{"path":{"type":"string"}}}"#) ?? fail std.NotFound {}
+    let body = ChatBody {
+        model: "m".clone(),
+        messages: [],
+        stream: true,
+        stream_options: StreamOptions { include_usage: true },
+        tools: [WireTool {
+            kind: "function".clone(),
+            function: WireFunction { name: "read".clone(), description: "lee".clone(), parameters: schema },
+        }],
+        tool_choice: Option.Some("auto".clone()),
+    }
+    let text = std.json.encode<ChatBody>(body)
+    assert text.contains("\"tools\":[{\"type\":\"function\"")
+    assert text.contains("\"tool_choice\":\"auto\"")
+}

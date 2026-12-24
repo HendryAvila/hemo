@@ -1,0 +1,9 @@
+.blood/
+target/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+.DS_Store
+requests/
