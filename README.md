@@ -26,13 +26,25 @@ inspirado en el modelo de durabilidad y extensiones de [Pi Durable](https://eare
 
 Linux x86-64 (v3) o macOS 15+ arm64, con Clang 16+ (`xcode-select --install` en macOS):
 
+Todo desde GitHub (`github.com`, `raw.githubusercontent.com` y las descargas de *releases* de
+`github.com`), sin CDNs externos ni repositorios de terceros:
+
 ```sh
+# Opción A — script directo de GitHub
 curl -fsSL https://raw.githubusercontent.com/HendryAvila/hemo/main/install.sh | sh
 ```
 
-El script instala el toolchain de Blood 0.0.22 (verificado por SHA-256) en
-`~/.local/share/hemo/`, descarga y compila `hemo` con `blood build --release`, y deja el binario en
-`~/.local/bin/hemo`. Variables opcionales: `PREFIX`, `BLOOD_BIN`, `HEMO_REF`.
+```sh
+# Opción B — clonar el repo y ejecutar su instalador (sin descargar una segunda copia)
+git clone https://github.com/HendryAvila/hemo.git
+cd hemo
+sh install.sh
+```
+
+El script instala el toolchain oficial de Blood 0.0.22 (tarball de release de `anomalyco/blood` en
+GitHub, verificado por SHA-256) en `~/.local/share/hemo/`, resuelve dependencias con `blood pkg fetch`,
+compila `hemo` con `blood build --release` y deja el binario en `~/.local/bin/hemo`. El propio script
+se puede leer antes de ejecutarlo. Variables opcionales: `PREFIX`, `BLOOD_BIN`, `HEMO_REF`.
 
 Desde el código:
 
