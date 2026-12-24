@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hemo — harness agéntico nativo en Blood</title>
+<meta name="description" content="hemo: harness agéntico mínimo y rápido escrito en Blood, con TUI, plugins y auto-modificación.">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d0e11'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='18' font-weight='700' text-anchor='middle' fill='%23e06c65'%3E%3E%3C/text%3E%3C/svg%3E">
+<script src="assets/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="mark">›</span> hemo <span class="ver">v0.7.0</span></a>
+  <nav class="topnav">
+    <a href="index.html" class="active">Inicio</a>
+    <a href="arquitectura.html">Arquitectura</a>
+    <a href="plugins.html">Plugins</a>
+  </nav>
+  <span class="spacer"></span>
+  <a class="ghlink" href="https://github.com/HendryAvila/hemo">GitHub ↗</a>
+  <button class="theme-btn menu-btn" id="menu-toggle" aria-label="Secciones">≡</button>
+  <button class="theme-btn" id="theme-toggle" aria-label="Tema">☾</button>
+</header>
+
+<main>
+  <div class="wrap">
+    <section class="hero">
+      <div>
+        <div class="eyebrow">Documentación · hemo v0.7.0</div>
+        <h1>Un harness agéntico que cabe en un binario y se reescribe a sí mismo<span class="dot">.</span></h1>
+        <p class="sub">Loop de agente con herramientas, streaming SSE, permisos y TUI de pantalla completa escrito íntegramente en Blood. Sin runtime, sin Node, sin GC: depende de 11 paquetes oficiales de Blood, vendorizados para compilar sin red ni git.</p>
+        <div class="cta">
+          <a class="btn primary" href="arquitectura.html">Leer la arquitectura →</a>
+          <a class="btn" href="plugins.html">Contrato de plugins</a>
+        </div>
+        <div class="install"><span class="prompt">$</span> <code class="cmd">curl -fsSL https://raw.githubusercontent.com/HendryAvila/hemo/main/install.sh | sh</code><button class="copy" data-copy="curl -fsSL https://raw.githubusercontent.com/HendryAvila/hemo/main/install.sh | sh">copiar</button></div>
+        <p class="mono-sm" style="margin-top:10px">Linux x86_64 (v3) · macOS 15+ arm64 · Clang 16+ · o <a class="link" href="https://github.com/HendryAvila/hemo">git clone + sh install.sh</a></p>
+      </div>
+      <div class="term" aria-label="Ejemplo de la TUI de hemo">
+  <div class="term-bar"><i></i><i></i><i></i> hemo — ghostty</div>
+<pre><span class="t-head"><span class="t-brand">hemo</span>   deepseek-v4.1-flash   a1b2c3d4<span style="float:right">ask   2.4k tok</span></span><span class="t-user"><b>›</b> Resume el repo en markdown con un bloque bash</span><span class="t-faint">  ▸ razonamiento · 72c</span>
+  hemo es un harness nativo en Blood.
+<span class="t-code">hemo --version   # hemo 0.7.0</span><span class="t-comp"><b>›</b> <span class="t-faint">▏Pregunta algo…</span></span><span class="t-faint" style="font-size:11px">Enter enviar · Alt+Enter línea · Ctrl+P comandos · PgUp/PgDn scroll · Esc abortar</span></pre>
+</div>
+    </section>
+
+    <div class="stats">
+      <div class="stat"><b>2.6 MB</b><span>binario nativo en release</span></div>
+      <div class="stat"><b>~9 ms</b><span>primer frame en pantalla</span></div>
+      <div class="stat"><b>36</b><span>tests headless, sin red</span></div>
+      <div class="stat"><b>0</b><span>deps externas al compilar (vendor)</span></div>
+    </div>
+
+    <h2 class="sec">Cómo funciona en 30 segundos</h2>
+    <p class="prose" style="color:var(--muted);max-width:70ch">La TUI nunca habla con la red: solo es estado y dibujo. Un hilo worker conduce una máquina de estados sans-I/O (<code>LoopState</code>) que pide “llamá al modelo”, “corré esta herramienta” o “pedí aprobación”. El host ejecuta, realimenta el estado y publica eventos para que la TUI pinte.</p>
+    <div class="flow">
+  <div class="step"><div class="n">01</div><b>TUI</b><span><code>on_event</code> / <code>update</code> escriben en <code>outbox</code> y redibujan</span></div>
+  <div class="step"><div class="n">02</div><b>Worker</b><span>hilo <code>fork</code>: <code>LoopState.next_action</code> decide el paso</span></div>
+  <div class="step"><div class="n">03</div><b>Proveedor</b><span>POST <code>/chat/completions</code> con SSE incremental pull</span></div>
+  <div class="step"><div class="n">04</div><b>Herramientas</b><span><code>read</code>/<code>write</code>/<code>edit</code>/<code>bash</code> + plugins, con permiso</span></div>
+  <div class="step"><div class="n">05</div><b>De vuelta</b><span><code>Msg</code> por <code>ui_ch</code> → <code>VList</code> virtualizada pinta</span></div>
+</div>
+    <p class="mono-sm">Detalle completo del loop, del stream SSE y de los hilos en <a class="link" href="arquitectura.html">Arquitectura →</a></p>
+
+    <h2 class="sec">Qué puedes cambiar</h2>
+    <div class="duo">
+      <div class="card">
+        <h3>Arquitectura</h3>
+        <p>Seis paquetes Blood con capacidades explícitas (<code>caps</code>): core sin I/O, proveedor OpenAI-compatible con TLS+SSE, herramientas, plugins, TUI virtualizada y CLI. El worker de la TUI es un <code>fork</code> con canales.</p>
+        <a class="more" href="arquitectura.html">Paquetes, loop, hilos y streaming →</a>
+      </div>
+      <div class="card">
+        <h3>Plugins y maleabilidad</h3>
+        <p>Una carpeta con <code>plugin.json</code> aporta herramientas al modelo, comandos en la paleta con panel de salida y texto de prompt. Nivel 0: <code>config.json</code>. Nivel 1: hemo edita su propia TUI y se reconstruye con <code>hemo build</code>.</p>
+        <a class="more" href="plugins.html">Contrato, ejemplos y niveles →</a>
+      </div>
+    </div>
+
+    <h2 class="sec">Capturas</h2>
+    <figure class="feature"><img src="screenshots/conversation.png" alt="TUI de hemo en una conversación real"><figcaption>Conversación real en la TUI: bloque de usuario, razonamiento, panel de código y tokens</figcaption></figure>
+    <div class="shots">
+      <figure><img src="screenshots/approval.png" alt="Modal de aprobación de bash"><figcaption>modo ask: aprobación de write/edit/bash</figcaption></figure>
+      <figure><img src="screenshots/palette.png" alt="Paleta de comandos con plugins"><figcaption>Ctrl+P: comandos base + plugins (/diff)</figcaption></figure>
+      <figure><img src="screenshots/plugin-diff.png" alt="Panel del plugin git-diff"><figcaption>plugin git-diff: /diff en un panel con scroll</figcaption></figure>
+      <figure><img src="screenshots/login.png" alt="Modal de login con key enmascarada"><figcaption>/login: key enmascarada, validada y guardada 0600</figcaption></figure>
+      <figure><img src="screenshots/streaming.png" alt="Streaming de la respuesta"><figcaption>streaming con razonamiento colapsado</figcaption></figure>
+      <figure><img src="screenshots/light.png" alt="Tema claro"><figcaption>HEMO_THEME=light o config.json</figcaption></figure>
+    </div>
+  </div>
+</main>
+<footer>
+  <div class="wrap">
+    <span>hemo — harness agéntico nativo en <a href="https://github.com/anomalyco/blood">Blood</a> · MIT © Hendry Avila</span>
+    <span><a href="https://github.com/HendryAvila/hemo">Repositorio</a> · <a href="/hemo/PLUGINS.md">PLUGINS.md</a> · <a href="/hemo/EXTENDING.md">EXTENDING.md</a> · <a href="/hemo/PLAN.md">PLAN.md</a></span>
+  </div>
+</footer>
+</body>
+</html>

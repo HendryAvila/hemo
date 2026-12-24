@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arquitectura — hemo</title>
+<meta name="description" content="Arquitectura interna de hemo: paquetes, loop sans-I/O, streaming SSE, TUI con hilos, credenciales y auto-construcción.">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d0e11'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='18' font-weight='700' text-anchor='middle' fill='%23e06c65'%3E%3E%3C/text%3E%3C/svg%3E">
+<script src="assets/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="mark">›</span> hemo <span class="ver">v0.7.0</span></a>
+  <nav class="topnav">
+    <a href="index.html">Inicio</a>
+    <a href="arquitectura.html" class="active">Arquitectura</a>
+    <a href="plugins.html">Plugins</a>
+  </nav>
+  <span class="spacer"></span>
+  <a class="ghlink" href="https://github.com/HendryAvila/hemo">GitHub ↗</a>
+  <button class="theme-btn menu-btn" id="menu-toggle" aria-label="Secciones">≡</button>
+  <button class="theme-btn" id="theme-toggle" aria-label="Tema">☾</button>
+</header>
+<div class="docs">
+  <aside class="side">
+<h4>Arquitectura</h4>
+<a class="active" href="#overview">Vista general</a>
+<a href="#paquetes">Paquetes y autoridades</a>
+<a href="#loop">El loop: hemo.core</a>
+<a href="#streaming">Proveedor y streaming</a>
+<a href="#herramientas">Herramientas nativas</a>
+<a href="#tui">La TUI y sus hilos</a>
+<a href="#credenciales">Credenciales y configuración</a>
+<a href="#build">Auto-construcción</a>
+<a href="#plugins-resumen">Plugins</a>
+<a href="#seguridad">Seguridad y límites</a>
+<a href="#rendimiento">Rendimiento</a>
+<a href="#compilar">Compilar y testear</a>
+<a href="#roadmap">Hoja de ruta</a>
+  </aside>
+  <main class="content">
+    <div class="pagehead">
+      <div class="eyebrow">Documentación técnica</div>
+      <h1>Arquitectura de hemo</h1>
+      <p class="lead">Cómo está partido el sistema, cómo se conduce el loop agéntico, cómo viaja un token desde el proveedor hasta la pantalla y dónde se conecta cada extensión.</p>
+    </div>
+
+<section id="overview">
+  <h2 class="sec"><span class="num">01</span>Vista general</h2>
+  <div class="prose">
+    <p>hemo es un <strong>harness agéntico nativo</strong>: un loop de modelo + herramientas + permisos + TUI compilado a un único binario. Está escrito todo en <a class="link" href="https://github.com/anomalyco/blood">Blood 0.0.22</a> (capacidades y efectos tipados) y sigue el modelo de <a class="link" href="https://earendil.com/posts/pi-durable/">Pi Durable</a>: estado sereno, pasos explícitos y herramientas con política de replay.</p>
+    <p>La idea central son <strong>dos planos bien separados</strong>: la máquina de estados del loop (<code>hemo.core</code>, sin I/O, testeable en memoria) y el host que ejecuta sus decisiones (red, archivos, procesos, terminal). La TUI es solo otro consumidor de ese loop.</p>
+    <figure class="diagram">
+<svg viewBox="0 0 980 422" role="img" aria-label="Diagrama de arquitectura de hemo">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--faint)"/></marker>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--accent)"/></marker>
+  </defs>
+
+  <rect class="dg-box-accent" x="8" y="18" width="300" height="156" rx="10"/>
+  <text class="dg-title" x="22" y="40">Hilo de UI · app/cli + pkg/tui</text>
+  <text class="dg-sub" x="22" y="62">tui.run(rt, state, draw, update, on_event)</text>
+  <text class="dg-sub" x="22" y="80">AppState · blocks · VList · overlays</text>
+  <text class="dg-sub" x="22" y="98">on_event / update → outbox (WorkerCmd)</text>
+  <text class="dg-sub" x="22" y="116">config.json · auth · paleta de plugins</text>
+  <text class="dg-sub" x="22" y="134">tui_run_pending → overlay de plugin</text>
+  <text class="dg-sub" x="22" y="152">os.Libc: terminal, WakeChannel</text>
+
+  <line class="dg-line-accent" x1="312" y1="88" x2="398" y2="88" marker-end="url(#a2)"/>
+  <text class="dg-label" x="312" y="78">cmd_ch · WorkerCmd</text>
+  <line class="dg-line" x1="404" y1="120" x2="312" y2="120" marker-end="url(#a)"/>
+  <text class="dg-label" x="324" y="136">ui_ch · Msg</text>
+
+  <rect class="dg-box" x="404" y="18" width="280" height="156" rx="10"/>
+  <text class="dg-title" x="418" y="40">Worker · fork dentro de scope</text>
+  <text class="dg-sub" x="418" y="62">recv(cmd_ch): Submit/Steer/Approval…</text>
+  <text class="dg-sub" x="418" y="80">tui_run_turn: next_action(registry)</text>
+  <text class="dg-sub" x="418" y="98">stream: buffers + flush cada 12 ms</text>
+  <text class="dg-sub" x="418" y="116">try_send(StreamFlush) / send(estado)</text>
+  <text class="dg-sub" x="418" y="134">SetMode · SetAuth · Logout · New…</text>
+  <text class="dg-sub" x="418" y="152">carga plugins (Fs) + ToolRegistry</text>
+
+  <line class="dg-line-accent" x1="688" y1="76" x2="704" y2="76" marker-end="url(#a2)"/>
+  <line class="dg-line" x1="710" y1="116" x2="688" y2="116" marker-end="url(#a)"/>
+
+  <rect class="dg-box-code" x="710" y="18" width="262" height="156" rx="10"/>
+  <text class="dg-title-light" x="724" y="40">pkg/provider · TLS + SSE</text>
+  <text class="dg-sub-light" x="724" y="62">open_stream(base, key, sid, model,</text>
+  <text class="dg-sub-light" x="724" y="80">  messages, tools, allow, cancel)</text>
+  <text class="dg-sub-light" x="724" y="98">POST /chat/completions (stream)</text>
+  <text class="dg-sub-light" x="724" y="116">HttpStream.open_with_cancel → pull</text>
+  <text class="dg-sub-light" x="724" y="134">parse_chunk → ModelEvent</text>
+  <text class="dg-sub-light" x="724" y="152">verify_key: GET /models</text>
+
+  <rect class="dg-box" x="710" y="196" width="262" height="52" rx="10"/>
+  <text class="dg-title" x="724" y="218">OpenCode Go · Ollama · vLLM</text>
+  <text class="dg-sub" x="724" y="236">API OpenAI-compatible (HTTPS / loopback)</text>
+  <line class="dg-line" x1="841" y1="174" x2="841" y2="192" marker-end="url(#a)"/>
+  <text class="dg-label" x="851" y="188">SSE</text>
+
+  <rect class="dg-box" x="404" y="216" width="280" height="116" rx="10"/>
+  <text class="dg-title" x="418" y="238">pkg/core · hemo.core (caps: [])</text>
+  <text class="dg-sub" x="418" y="260">LoopState sans-I/O: Phase, StepAction</text>
+  <text class="dg-sub" x="418" y="278">next_action · feed_model_event/end</text>
+  <text class="dg-sub" x="418" y="296">feed_approval · feed_tool_result</text>
+  <text class="dg-sub" x="418" y="314">submit · steer · abort · decide(mode)</text>
+  <line class="dg-line" x1="470" y1="174" x2="470" y2="212" marker-end="url(#a)"/>
+  <line class="dg-line" x1="524" y1="216" x2="524" y2="178" marker-end="url(#a)"/>
+  <text class="dg-label" x="532" y="200">acciones / eventos</text>
+
+  <rect class="dg-box" x="8" y="216" width="300" height="116" rx="10"/>
+  <text class="dg-title" x="22" y="238">Herramientas</text>
+  <text class="dg-sub" x="22" y="260">pkg/stdtools: read · write · edit · bash</text>
+  <text class="dg-sub" x="22" y="278">pkg/plugins: &lt;plugin&gt;.&lt;tool&gt; argv sin shell</text>
+  <text class="dg-sub" x="22" y="296">env limpio: PATH/HOME/TERM/LANG</text>
+  <text class="dg-sub" x="22" y="314">replay Safe | UnsafeOnce · timeout 120 s</text>
+  <line class="dg-line" x1="400" y1="250" x2="312" y2="250" marker-end="url(#a)"/>
+  <text class="dg-label" x="318" y="244">RunTool</text>
+  <line class="dg-line" x1="308" y1="290" x2="400" y2="290" marker-end="url(#a)"/>
+  <text class="dg-label" x="314" y="304">feed_tool_result</text>
+
+  <rect class="dg-box" x="710" y="264" width="262" height="52" rx="10"/>
+  <text class="dg-title" x="724" y="286">~/.config/hemo/</text>
+  <text class="dg-sub" x="724" y="304">auth.json 0600 · config.json · plugins/</text>
+
+  <rect class="dg-box" x="8" y="352" width="964" height="56" rx="10"/>
+  <text class="dg-title" x="22" y="374">Auto-modificación · hemo build</text>
+  <text class="dg-sub" x="22" y="392">source_dir + find_blood → blood check → blood test → blood build --release → swap atómico (out → out.prev)</text>
+</svg>
+<figcaption>Vista general: dos hilos (UI y worker), la máquina de estados sin I/O en el centro y el host que ejecuta las acciones.</figcaption>
+</figure>
+  </div>
+</section>
+<section id="paquetes">
+  <h2 class="sec"><span class="num">02</span>Paquetes y autoridades</h2>
+  <div class="prose">
+    <p>El workspace Blood (<code>workspace.blood</code>) declara <code>members: ["pkg/*", "app/*", "vendor/*"]</code> y <code>toolchain: "0.0.22"</code>. Cada paquete declara sus capacidades (<code>caps</code>) de forma explícita: omitirlas daría acceso total al host.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Paquete</th><th>caps</th><th>Responsabilidad</th><th>Archivos clave</th></tr></thead>
+      <tbody>
+        <tr><td><strong>hemo.core</strong><br><code>pkg/core</code></td><td><code>[]</code></td><td>Loop sans-I/O: Session, Message, Usage, LoopState, StepAction, PermissionMode, ToolRegistry, replay, steer/abort.</td><td><code>lib.blood</code></td></tr>
+        <tr><td><strong>hemo.provider</strong><br><code>pkg/provider</code></td><td><code>.Clock .Fs .Net .Process .Random .Scheduler</code></td><td>API OpenAI-compatible: cuerpo del request, parser SSE con <code>std.json</code>, <code>ChatStream</code> pull-based y <code>verify_key</code> (GET /models).</td><td><code>lib.blood</code></td></tr>
+        <tr><td><strong>hemo.stdtools</strong><br><code>pkg/stdtools</code></td><td><code>.Fs .Process</code></td><td>Herramientas nativas <code>read</code>, <code>write</code>, <code>edit</code>, <code>bash</code>; specs con política de replay.</td><td><code>lib.blood</code></td></tr>
+        <tr><td><strong>hemo.plugins</strong><br><code>pkg/plugins</code></td><td><code>.Fs .Process</code></td><td>Carga <code>plugin.json</code>, expande <code>argv</code> sin shell, ejecuta tools y comandos de paleta, arma prompt y ToolSpecs.</td><td><code>lib.blood</code></td></tr>
+        <tr><td><strong>hemo.tui</strong><br><code>pkg/tui</code></td><td><code>[.Env]</code></td><td>TUI sans-I/O sobre el paquete <code>tui</code>: AppState/Msg/WorkerCmd, update/on_event/draw, paleta, overlays, markdown ligero, login enmascarado.</td><td><code>app.blood</code> <code>view.blood</code></td></tr>
+        <tr><td><strong>hemo.cli</strong><br><code>app/cli</code></td><td><code>.Clock .Env .Fs .Net .Process .Random .Scheduler .Stdio</code></td><td>Entrypoint <code>hemo</code>: flags, <code>run</code>, <code>login/logout/auth</code>, <code>build</code>, <code>config</code>, worker de la TUI, auth/config/selfhost.</td><td><code>main.blood</code> <code>tui_host.blood</code> <code>auth.blood</code> <code>config.blood</code> <code>selfhost.blood</code></td></tr>
+        <tr><td><strong>vendor/*</strong></td><td>según paquete</td><td>11 paquetes oficiales de Blood 0.0.22 vendorizados: <code>tui terminal ansi fuzzy ui.doc ui.tokens http http.tls schedule tls tls.io</code>. Compila sin red ni git.</td><td><code>vendor/&lt;name&gt;</code></td></tr>
+      </tbody>
+    </table></div>
+    <p><code>package.lock</code> queda con <code>deps: []</code>: no hay descargas externas al compilar. Las dependencias de Blood son código MIT copiado del cache oficial sin modificar; solo se recortaron tests y metadatos de cada manifest.</p>
+  </div>
+</section>
+<section id="loop">
+  <h2 class="sec"><span class="num">03</span>El loop: hemo.core</h2>
+  <div class="prose">
+    <p><code>LoopState</code> es una máquina de estados <em>pull</em>: el host pregunta qué hacer con <code>next_action(registry)</code> y obtiene un <code>StepAction</code>. Nada dentro de <code>hemo.core</code> hace I/O ni guarda closures.</p>
+    <div class="codeblock"><div class="cb-head"><span>blood</span><button class="copy" data-copy="pub enum StepAction {
+    CallModel { turn: u32 },
+    RequestApproval { call: ToolCall, replay: ReplayPolicy },
+    RunTool { call: ToolCall, replay: ReplayPolicy },
+    Done { reason: FinishReason },
+    Failed { message: str },
+}
+
+enum Phase { NeedModel, Streaming, NeedTool, AwaitApproval, Done, Failed }">copiar</button></div><pre><code>pub enum StepAction {
+    CallModel { turn: u32 },
+    RequestApproval { call: ToolCall, replay: ReplayPolicy },
+    RunTool { call: ToolCall, replay: ReplayPolicy },
+    Done { reason: FinishReason },
+    Failed { message: str },
+}
+
+enum Phase { NeedModel, Streaming, NeedTool, AwaitApproval, Done, Failed }</code></pre></div>
+    <figure class="diagram">
+<svg viewBox="0 0 820 200" role="img" aria-label="Máquina de estados del loop">
+  <defs><marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="var(--faint)"/></marker></defs>
+  <rect class="dg-box-accent" x="10" y="30" width="128" height="52" rx="9"/>
+  <text class="dg-title" x="24" y="52">NeedModel</text><text class="dg-sub" x="24" y="68">CallModel</text>
+  <rect class="dg-box" x="186" y="30" width="128" height="52" rx="9"/>
+  <text class="dg-title" x="200" y="52">Streaming</text><text class="dg-sub" x="200" y="68">feed_model_*</text>
+  <rect class="dg-box" x="362" y="30" width="128" height="52" rx="9"/>
+  <text class="dg-title" x="376" y="52">NeedTool</text><text class="dg-sub" x="376" y="68">RunTool / Ask</text>
+  <rect class="dg-box" x="538" y="30" width="140" height="52" rx="9"/>
+  <text class="dg-title" x="550" y="52">AwaitApproval</text><text class="dg-sub" x="550" y="68">RequestApproval</text>
+  <rect class="dg-box" x="538" y="140" width="140" height="46" rx="9"/>
+  <text class="dg-title" x="576" y="168">Done</text>
+  <rect class="dg-box" x="712" y="30" width="96" height="46" rx="9"/>
+  <text class="dg-title" x="736" y="58">Failed</text>
+  <line class="dg-line" x1="138" y1="56" x2="182" y2="56" marker-end="url(#b)"/>
+  <line class="dg-line" x1="314" y1="56" x2="358" y2="56" marker-end="url(#b)"/>
+  <text class="dg-label" x="304" y="22">hay tool_calls</text>
+  <line class="dg-line" x1="490" y1="56" x2="534" y2="56" marker-end="url(#b)"/>
+  <text class="dg-label" x="482" y="22">decide() = Ask</text>
+  <line class="dg-line" x1="608" y1="82" x2="608" y2="136" marker-end="url(#b)"/>
+  <text class="dg-label" x="616" y="112">feed_approval</text>
+  <path class="dg-line" d="M362 68 C 250 150, 110 150, 74 86" marker-end="url(#b)"/>
+  <text class="dg-label" x="120" y="146">resultado → NeedModel (o Done si no hay calls)</text>
+  <line class="dg-line" x1="678" y1="163" x2="742" y2="80" marker-end="url(#b)"/>
+  <text class="dg-label" x="688" y="118">submit() nuevo</text>
+  <text class="dg-label" x="24" y="106">submit() → NeedModel · steer() se inyecta al cerrar el turno</text>
+</svg>
+<figcaption>LoopState (pkg/core/lib.blood): cada transición es pura; el host solo ejecuta el StepAction devuelto y realimenta el estado.</figcaption>
+</figure>
+    <h3>Realimentación</h3>
+    <ul>
+      <li><code>feed_model_event(ev)</code> aplica deltas al <code>Session</code> (texto, razonamiento, tool calls, usage, finish).</li>
+      <li><code>feed_model_end()</code> commitea el mensaje del asistente: con tool calls pasa a <code>NeedTool</code>; sin ellas, <code>Done</code> y aplica los <code>steer</code> pendientes.</li>
+      <li><code>feed_approval(ok)</code> acepta o deniega la tool pendiente; <code>feed_tool_result(call_id, result)</code> avanza el índice y vuelve a <code>NeedModel</code> al terminar la tanda.</li>
+      <li><code>submit(text)</code> inicia una petición nueva desde reposo (reinicia <code>turn</code> y limpia estado residual). <code>steer(text)</code> encola una inyección para el cierre del turno; <code>abort()</code> conserva el texto parcial y descarta tools pendientes.</li>
+    </ul>
+    <h3>Permisos</h3>
+    <p><code>decide(mode, replay)</code> resuelve en orden: <code>deny</code> gana siempre, luego <code>allow</code>, luego el modo. <code>ReadOnly</code> deniega <code>UnsafeOnce</code>; <code>Ask</code> pide aprobación para <code>UnsafeOnce</code> y auto-aprueba <code>Safe</code>; <code>Autonomous</code> aprueba todo. En el host, <code>Ask</code> falla cerrado si no hay forma de preguntar.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Modo</th><th>read / tools safe</th><th>write / edit / bash · plugins unsafe</th></tr></thead>
+      <tbody>
+        <tr><td><code>ask</code> (def.)</td><td>auto</td><td>pide aprobación (modal en TUI, stdin en <code>run</code>)</td></tr>
+        <tr><td><code>read-only</code></td><td>auto</td><td>denegado (se registra un error para el modelo)</td></tr>
+        <tr><td><code>autonomous</code></td><td>auto</td><td>aprobado sin preguntar</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+<section id="streaming">
+  <h2 class="sec"><span class="num">04</span>Proveedor y streaming</h2>
+  <div class="prose">
+    <p><code>pkg/provider</code> habla con cualquier API OpenAI-compatible (<code>/chat/completions</code>, <code>stream: true</code>). El cuerpo se construye con <code>@derive(std.Json)</code> (omite campos vacíos y manda <code>tool_choice</code> solo si hay tools). Contra OpenCode se añade <code>x-opencode-session</code> con el id de la sesión.</p>
+    <p>El stream es <strong>pull</strong>: <code>open_stream(...)</code> devuelve un <code>linear struct ChatStream</code> que envuelve un <code>http.HttpStream</code> abierto con <code>open_with_cancel</code>, un <code>SseParser</code> y un <code>CancelToken</code>. El worker llama <code>next_batch()</code>, que procesa chunks SSE completos y devuelve <code>Vec&lt;ModelEvent&gt;</code>.</p>
+    <div class="codeblock"><div class="cb-head"><span>blood</span><button class="copy" data-copy="pub enum ModelEvent {
+    TextDelta(str), ReasoningDelta(str),
+    ToolCallDelta { index: u64, id: str, name: str, args_chunk: str },
+    Usage(Usage), Finish(FinishReason), Malformed(Malformed),
+}">copiar</button></div><pre><code>pub enum ModelEvent {
+    TextDelta(str), ReasoningDelta(str),
+    ToolCallDelta { index: u64, id: str, name: str, args_chunk: str },
+    Usage(Usage), Finish(FinishReason), Malformed(Malformed),
+}</code></pre></div>
+    <p>Los deltas de tool-call se ensamblan por <code>index</code> en el <code>Session</code>; <code>commit_assistant()</code> devuelve los <code>ToolCall</code> completos. El parser no reimplementa SSE: usa <code>http.SseParser</code> y solo parsea el JSON de cada <code>data:</code> con <code>std.json.Cursor</code>/<code>Pull</code> (rutas rápidas sin DOM por chunk).</p>
+    <p><code>verify_key(base_url, api_key, sid, allow)</code> hace <code>GET {base}/models</code> con bearer y devuelve <code>KeyCheck { ok, status, message }</code>: es lo que usan <code>/login</code> y <code>hemo login</code> para validar antes de guardar.</p>
+    <div class="note"><b>Transporte:</b> <code>StreamConfig</code> bloquea <code>http://</code> y direcciones privadas salvo <code>allow_local</code> (solo loopback <code>127.0.0.1</code>, <code>localhost</code>, <code>[::1]</code> para Ollama/vLLM). El TLS nativo de Blood 0.0.22 es pre-alpha y no está auditado.</div>
+  </div>
+</section>
+
+<section id="herramientas">
+  <h2 class="sec"><span class="num">05</span>Herramientas nativas</h2>
+  <div class="prose">
+    <p><code>hemo.stdtools</code> define las cuatro herramientas base y su política de replay. Todas devuelven <code>ToolCallResult { output, is_error }</code>: los errores vuelven al modelo como texto, nunca tumban el turno.</p>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Tool</th><th>Replay</th><th>Detalle</th></tr></thead>
+      <tbody>
+        <tr><td><code>read</code></td><td><span class="pill ok">Safe</span></td><td>Lee hasta 256 KiB (<code>MAX_READ = 262144</code>) con <code>read_regular_bounded_nofollow</code>; rechaza symlinks y binarios no UTF-8.</td></tr>
+        <tr><td><code>write</code></td><td><span class="pill warn">UnsafeOnce</span></td><td>Escritura atómica (<code>write_atomic</code>), crea directorios; tope 256 KiB.</td></tr>
+        <tr><td><code>edit</code></td><td><span class="pill warn">UnsafeOnce</span></td><td>Reemplazo exacto de <code>old</code> (no vacío) por <code>new</code>; falla si <code>old</code> no aparece o es ambiguo.</td></tr>
+        <tr><td><code>bash</code></td><td><span class="pill warn">UnsafeOnce</span></td><td><code>/bin/sh -c</code> (sin shell de login), <code>cwd</code> de la sesión, timeout acotado (máx. 600 s), salida hasta 64 KiB; <code>is_error</code> si exit≠0, señal o timeout.</td></tr>
+      </tbody>
+    </table></div>
+    <p>El proceso hijo de <code>bash</code> (y de los plugins) recibe un <strong>entorno limpio</strong> con solo <code>PATH</code>, <code>HOME</code>, <code>TERM=dumb</code> y <code>LANG=C.UTF-8</code>: nunca hereda <code>OPENCODE_GO_API_KEY</code>. Ese allowlist se construye en el hilo de UI (<code>tui_child_env()</code>) porque <code>std.sys.EnvSys</code> no es shareable y el worker corre en un <code>fork</code>.</p>
+  </div>
+</section>
+
+<section id="tui">
+  <h2 class="sec"><span class="num">06</span>La TUI y sus hilos</h2>
+  <div class="prose">
+    <p><code>pkg/tui</code> (<code>hemo.tui</code>) es <strong>sans-I/O</strong> y se testea headless con <code>tui.TestApp</code>: expone <code>AppState</code>, <code>Msg</code> (worker → UI), <code>WorkerCmd</code> (UI → worker), <code>update</code>, <code>on_event</code> y <code>draw</code>.</p>
+    <p>La UI corre <code>tui.run(rt, state, config, wake, ui_ch, draw, update, on_event)</code> en el hilo principal. El agente corre dentro de <code>scope { let task = fork { tui_worker(...) } … }</code> con dos <code>std.sync.Channel</code> (lineales: <code>release</code> al final) y un <code>terminal.WakeChannel</code> para despertar el loop de eventos.</p>
+    <ul>
+      <li><strong>UI → worker:</strong> <code>outbox: Vec&lt;WorkerCmd&gt;</code> se vacía en <code>tui_drain</code> tras cada <code>update</code>/<code>on_event</code> con <code>send</code> bloqueante (los eventos de estado no se pierden); <code>StreamFlush</code> usa <code>try_send</code> para no bloquear el render.</li>
+      <li><strong>worker → UI:</strong> <code>TurnStarted</code>, <code>StreamFlush</code> (deltas de texto/razonamiento coalescidos cada 12 ms), <code>ToolStart</code>/<code>ToolEnd</code>, <code>ApprovalNeeded</code>, <code>TurnEnded</code>, <code>WorkerError</code>, <code>Aborted</code>, <code>SessionReset</code>, <code>AuthSaved</code>/<code>AuthError</code>/<code>AuthLoggedOut</code>, <code>PluginView</code>.</li>
+    </ul>
+    <h3>Render</h3>
+    <p>El transcript usa <code>VList</code> (alturas medidas por bloque con <code>ui.tokens.wrap_break</code>) y pinta solo el rango visible (<code>visible_range</code> + spacers). La columna de lectura se centra y se limita a 92 celdas en pantallas anchas. Bloques: usuario (<code>›</code> sobre panel <code>sel</code>), asistente (markdown ligero: los fences <code>```</code> se pintan como panel con borde izquierdo y se quitan backticks y <code>**</code>), razonamiento colapsado (<code>▸ razonamiento · Nc</code>), tool en una línea con resumen humano y duración, y error con borde rojo.</p>
+    <h3>Overlays y teclado</h3>
+    <p>Todo se enmarca en <code>OverlayKind</code>: <code>Palette</code> (<span class="pill">Ctrl+P</span>), <code>Help</code>, <code>Login</code> y <code>PluginView</code> (panel con scroll para comandos de plugins). <span class="pill">Enter</span> envía o encola un <em>steer</em> si el agente trabaja; <span class="pill">Alt+Enter</span> inserta salto; <span class="pill">Ctrl+O</span> expande el último bloque; <span class="pill">PgUp/PgDn</span> mueve el transcript; <span class="pill">Esc</span> cierra overlay → aborta turno → limpia la entrada; <span class="pill">Ctrl+C</span> sale en reposo o aborta si está ocupado.</p>
+    <p>El texto de modelo y de tools se dibuja con <code>text_untrusted</code> (sanitiza escapes ANSI y controles), y se maneja <code>terminal.Event.Paste</code> (pegado entre corchetes de Cmd+V/Ctrl+Shift+V) en <code>/login</code> (enmascarado), paleta y compositor.</p>
+  </div>
+</section>
+<section id="credenciales">
+  <h2 class="sec"><span class="num">07</span>Credenciales y configuración</h2>
+  <div class="prose">
+    <p>La credencial se resuelve con precedencia <strong>flag → variable de entorno → archivo</strong>:</p>
+    <ul>
+      <li><code>--base-url</code> / <code>--model</code> pisan <code>~/.config/hemo/config.json</code> y los defaults.</li>
+      <li><code>OPENCODE_GO_API_KEY</code> pisa el archivo de auth.</li>
+      <li><code>~/.config/hemo/auth.json</code> (respeta <code>XDG_CONFIG_HOME</code>), permisos <strong>0600</strong>, escritura atómica con <code>replace_file_bytes_with_mode(..., .Synced, 0o600)</code>.</li>
+    </ul>
+    <div class="codeblock"><div class="cb-head"><span>~/.config/hemo/auth.json</span><button class="copy" data-copy="{
+  &quot;version&quot;: 1,
+  &quot;provider&quot;: &quot;opencode_go&quot;,
+  &quot;api_key&quot;: &quot;sk-…&quot;,
+  &quot;base_url&quot;: &quot;https://opencode.ai/zen/go/v1&quot;
+}">copiar</button></div><pre><code>{
+  &quot;version&quot;: 1,
+  &quot;provider&quot;: &quot;opencode_go&quot;,
+  &quot;api_key&quot;: &quot;sk-…&quot;,
+  &quot;base_url&quot;: &quot;https://opencode.ai/zen/go/v1&quot;
+}</code></pre></div>
+    <p><strong>Flujo de <code>/login</code>:</strong> el modal pide la key enmascarada con <code>•</code>; al confirmar, la UI encola <code>WorkerCmd.SetAuth { api_key }</code>. El worker valida contra <code>GET /models</code>, guarda el archivo 0600, cambia su <code>cur_key</code> en memoria y emite <code>Msg.AuthSaved { last4 }</code>: el turno siguiente ya usa la credencial nueva sin reiniciar. <code>/logout</code> borra el archivo y vacía la key en memoria. En CLI: <code>hemo login</code>, <code>hemo logout</code>, <code>hemo auth status</code>.</p>
+    <p><code>base_url</code> se valida al guardar y al usar: solo <code>https://</code> o loopback <code>http://</code>. La key nunca se imprime completa: solo <code>…últimos4</code> (<code>mask_key</code>).</p>
+    <div class="codeblock"><div class="cb-head"><span>~/.config/hemo/config.json (opcional)</span><button class="copy" data-copy="{
+  &quot;theme&quot;: &quot;light&quot;,
+  &quot;accent&quot;: &quot;#3a7bd5&quot;,
+  &quot;model&quot;: &quot;deepseek-v4.1-flash&quot;,
+  &quot;base_url&quot;: &quot;https://opencode.ai/zen/go/v1&quot;
+}">copiar</button></div><pre><code>{
+  &quot;theme&quot;: &quot;light&quot;,
+  &quot;accent&quot;: &quot;#3a7bd5&quot;,
+  &quot;model&quot;: &quot;deepseek-v4.1-flash&quot;,
+  &quot;base_url&quot;: &quot;https://opencode.ai/zen/go/v1&quot;
+}</code></pre></div>
+    <p>El tema también se fuerza con <code>HEMO_THEME=light</code>. <code>hemo config</code> muestra la ruta y los valores activos. Tema, acento, modelo y base_url se cambian sin recompilar.</p>
+  </div>
+</section>
+
+<section id="build">
+  <h2 class="sec"><span class="num">08</span>Auto-construcción: hemo build</h2>
+  <div class="prose">
+    <p>hemo busca su fuente editable con <code>source_dir()</code>: <code>HEMO_SRC</code> → <code>$XDG_DATA_HOME/hemo/src/repo</code> → <code>~/.local/share/hemo/src/repo</code> → cwd si tiene <code>workspace.blood</code>. A Blood lo busca con <code>find_blood()</code>: <code>BLOOD_BIN</code> → <code>$XDG_DATA_HOME/hemo/blood-0.0.22/blood</code> → <code>~/.local/share/hemo/blood-0.0.22/blood</code> → <code>blood</code> en <code>PATH</code>.</p>
+    <p>El prompt de sistema incluye esa ruta y la instrucción de reconstruir; así el agente puede editar su propia TUI (<code>pkg/tui/*</code>), sus herramientas o el CLI con <code>read</code>/<code>write</code>/<code>edit</code>/<code>bash</code> y luego correr:</p>
+    <div class="codeblock"><div class="cb-head"><span>sh</span><button class="copy" data-copy="hemo build            # check + test + release, swap atómico y backup .prev">copiar</button></div><pre><code>hemo build            # check + test + release, swap atómico y backup .prev</code></pre></div>
+    <p>El comando corre, en este orden y con <code>cwd = source_dir</code>: <code>blood check</code> → <code>blood test</code> → <code>blood build --release hemo.cli.main -o &lt;out&gt;.new</code>. Si todo pasa, renombra el binario actual a <code>&lt;out&gt;.prev</code> y el nuevo a <code>&lt;out&gt;</code>; si falla cualquier paso, el binario actual no se toca. <code>--fast</code> omite check y tests; <code>--src</code>, <code>--out</code> y <code>--blood</code> permiten rutas explícitas. La TUI nueva se ve al reiniciar el proceso (rollback: mover <code>.prev</code> sobre el binario).</p>
+  </div>
+</section>
+
+<section id="plugins-resumen">
+  <h2 class="sec"><span class="num">09</span>Plugins</h2>
+  <div class="prose">
+    <p>Los plugins declarativos (<code>pkg/plugins</code>) convierten la base en algo maleable sin tocar Blood: una carpeta con <code>plugin.json</code> aporta herramientas (<code>&lt;plugin&gt;.&lt;tool&gt;</code>), comandos de paleta con panel de salida y texto de prompt. Se cargan desde <code>./.hemo/plugins/</code>, <code>~/.config/hemo/plugins/</code> y <code>&lt;fuente&gt;/plugins/</code>. Contrato completo, ejemplos y límites en <a class="link" href="plugins.html">Plugins →</a>.</p>
+  </div>
+</section>
+<section id="seguridad">
+  <h2 class="sec"><span class="num">10</span>Seguridad y límites</h2>
+  <div class="prose">
+    <ul>
+      <li><strong>Capacidades por paquete</strong> (<code>caps</code>): <code>hemo.core</code> no tiene ninguna; las herramientas tienen <code>.Fs/.Process</code>; el proveedor <code>.Net</code> y TLS.</li>
+      <li><strong>Worker en <code>fork</code></strong>: solo toca servicios <code>shareable</code>; <code>Env</code> se lee en el hilo de UI y se pasa como datos (<code>cwd</code>, <code>env</code>, <code>auth_path</code>, prompt de sistema).</li>
+      <li><strong>Entorno limpio</strong> para <code>bash</code> y plugins: nunca se filtran claves.</li>
+      <li><strong>Sin shell en plugins</strong>: <code>argv</code> como array, tokens <code>{arg}</code>/<code>{plugin_dir}</code>, sin interpolación de shell.</li>
+      <li><strong>Texto no confiable</strong> (<code>text_untrusted</code>) para modelo y tools en la TUI; <code>terminal.push_sanitized</code> en pegado.</li>
+      <li><strong>Credenciales</strong> 0600 atómicas, validación de <code>base_url</code>, key enmascarada y sin logs.</li>
+      <li><strong>Límites duros</strong>: lectura 256 KiB, salida de tools 64 KiB, bash hasta 600 s, tools de plugin 120 s, respuesta SSE acotada.</li>
+      <li><strong>Blood 0.0.22 es pre-alpha</strong> y su TLS no está auditado: no lo uses para secretos críticos.</li>
+    </ul>
+  </div>
+</section>
+
+<section id="rendimiento">
+  <h2 class="sec"><span class="num">11</span>Rendimiento</h2>
+  <div class="prose">
+    <div class="tablewrap"><table>
+      <thead><tr><th>Medida</th><th>Valor</th><th>Cómo</th></tr></thead>
+      <tbody>
+        <tr><td>Binario release</td><td>~2.6 MB</td><td>compilación nativa con Clang, sin runtime ni GC</td></tr>
+        <tr><td>Primer frame de la TUI</td><td>~9 ms medido en PTY</td><td>render diferencial de <code>tui</code>; arranque sin red</td></tr>
+        <tr><td>Latencia añadida al stream</td><td>~12 ms de coalescing</td><td>deltas agrupados antes de <code>StreamFlush</code>; el parse SSE no bloquea al render</td></tr>
+        <tr><td>Transcript</td><td>O(visibles)</td><td><code>VList</code> con alturas medidas y <code>visible_range</code>; sin clonar bloques en el loop visible</td></tr>
+        <tr><td>Tests</td><td>36 headless, sin red</td><td><code>blood test</code>: core, provider, tools, tui con <code>TestApp</code>, plugins, auth y config</td></tr>
+      </tbody>
+    </table></div>
+    <p>El binario incluye el render de la TUI y el cliente HTTP/TLS nativos; el parser SSE usa <code>http.SseParser</code> y el JSON con tipos derivados de <code>std.json</code>.</p>
+  </div>
+</section>
+
+<section id="compilar">
+  <h2 class="sec"><span class="num">12</span>Compilar y testear</h2>
+  <div class="prose">
+    <div class="codeblock"><div class="cb-head"><span>sh</span><button class="copy" data-copy="# Toolchain: Blood 0.0.22 (install.sh lo deja en ~/.local/share/hemo/)
+blood check                 # tipos, efectos, capacidades
+blood test                  # 36 tests, sin red
+blood build --release hemo.cli.main -o target/hemo
+./target/hemo               # TUI
+./target/hemo run -p &quot;…&quot;    # headless
+./target/hemo build         # se reconstruye a sí mismo">copiar</button></div><pre><code># Toolchain: Blood 0.0.22 (install.sh lo deja en ~/.local/share/hemo/)
+blood check                 # tipos, efectos, capacidades
+blood test                  # 36 tests, sin red
+blood build --release hemo.cli.main -o target/hemo
+./target/hemo               # TUI
+./target/hemo run -p &quot;…&quot;    # headless
+./target/hemo build         # se reconstruye a sí mismo</code></pre></div>
+    <p>Si Blood no está en <code>PATH</code>, <code>hemo build</code> lo encuentra en el directorio de datos. El <code>install.sh</code> del repo instala Blood 0.0.22 verificado por SHA-256, compila con las dependencias vendorizadas (sin red ni git) y deja el binario en <code>~/.local/bin/hemo</code>.</p>
+  </div>
+</section>
+
+<section id="roadmap">
+  <h2 class="sec"><span class="num">13</span>Hoja de ruta</h2>
+  <div class="prose">
+    <ul>
+      <li><span class="pill ok">Hecho</span> loop multi-turno, streaming SSE, tools, permisos, TUI virtualizada, login/auth, config, auto-construcción y plugins declarativos v1.</li>
+      <li><span class="pill">Siguiente</span> <strong>Fase 3 — durabilidad</strong>: sesiones JSONL append-only, <code>resume</code> tras crash, <code>fork</code> de sesión, compactación.</li>
+      <li><span class="pill">Siguiente</span> plugins v1.1: hooks (<code>on_submit</code>, <code>after_tool</code>), manifiestos TOML/MD, previews nativas en la TUI.</li>
+      <li><span class="pill">Después</span> cliente MCP stdio, tool calls en paralelo, <code>glob</code>/<code>grep</code>, <code>hemo rpc --stdio</code>, benchmarks reproducibles.</li>
+    </ul>
+    <div class="note"><b>Documentos fuente:</b> <a class="link" href="https://github.com/HendryAvila/hemo/blob/main/docs/PLUGINS.md">PLUGINS.md</a>, <a class="link" href="https://github.com/HendryAvila/hemo/blob/main/docs/EXTENDING.md">EXTENDING.md</a>, <a class="link" href="https://github.com/HendryAvila/hemo/blob/main/docs/PLAN.md">PLAN.md</a> y las revisiones de diseño en el repositorio.</div>
+  </div>
+</section>
+
+    <hr class="rule">
+  </main>
+</div>
+<footer>
+  <div class="wrap">
+    <span>hemo — harness agéntico nativo en <a href="https://github.com/anomalyco/blood">Blood</a> · MIT © Hendry Avila</span>
+    <span><a href="https://github.com/HendryAvila/hemo">Repositorio</a> · <a href="/hemo/PLUGINS.md">PLUGINS.md</a> · <a href="/hemo/EXTENDING.md">EXTENDING.md</a> · <a href="/hemo/PLAN.md">PLAN.md</a></span>
+  </div>
+</footer>
+</body>
+</html>

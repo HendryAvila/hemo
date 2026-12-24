@@ -32,6 +32,10 @@ inspirado en el modelo de durabilidad y extensiones de [Pi Durable](https://eare
 |---|---|---|
 | ![aprobación](docs/screenshots/approval.png) | ![paleta](docs/screenshots/palette.png) | ![tema claro](docs/screenshots/light.png) |
 
+## Documentación
+
+**[hendryavila.github.io/hemo](https://hendryavila.github.io/hemo/)** — arquitectura completa, cómo funciona el loop, la TUI, los hilos, las credenciales, la auto-construcción y el contrato de plugins.
+
 ## Instalación
 
 Linux x86-64 (v3) o macOS 15+ arm64, con Clang 16+ (`xcode-select --install` en macOS):

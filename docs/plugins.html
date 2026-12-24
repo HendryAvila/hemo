@@ -1,0 +1,316 @@
+<!doctype html>
+<html lang="es" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plugins — hemo</title>
+<meta name="description" content="Contrato de plugins de hemo: plugin.json, herramientas, comandos de paleta, tokens, ejemplos git-diff y motion.">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230d0e11'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='18' font-weight='700' text-anchor='middle' fill='%23e06c65'%3E%3E%3C/text%3E%3C/svg%3E">
+<script src="assets/app.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <a class="brand" href="index.html"><span class="mark">›</span> hemo <span class="ver">v0.7.0</span></a>
+  <nav class="topnav">
+    <a href="index.html">Inicio</a>
+    <a href="arquitectura.html">Arquitectura</a>
+    <a href="plugins.html" class="active">Plugins</a>
+  </nav>
+  <span class="spacer"></span>
+  <a class="ghlink" href="https://github.com/HendryAvila/hemo">GitHub ↗</a>
+  <button class="theme-btn menu-btn" id="menu-toggle" aria-label="Secciones">≡</button>
+  <button class="theme-btn" id="theme-toggle" aria-label="Tema">☾</button>
+</header>
+<div class="docs">
+  <aside class="side">
+<h4>Plugins</h4>
+<a class="active" href="#que-es">Qué es un plugin</a>
+<a href="#cargar">Dónde se cargan</a>
+<a href="#contrato">El contrato plugin.json</a>
+<a href="#ejecucion">Ejecución y tokens</a>
+<a href="#comandos">Comandos de paleta</a>
+<a href="#ejemplos">Ejemplos incluidos</a>
+<a href="#crear">Crear uno en 3 pasos</a>
+<a href="#niveles">Niveles de extensión</a>
+<a href="#limites">Límites y siguiente paso</a>
+  </aside>
+  <main class="content">
+    <div class="pagehead">
+      <div class="eyebrow">Extensión · sin compilar</div>
+      <h1>Plugins de hemo</h1>
+      <p class="lead">Un plugin es una carpeta con un <code>plugin.json</code>. Aporta herramientas para el agente, comandos para la paleta y texto para el prompt, sin tocar Blood ni recompilar.</p>
+    </div>
+
+<section id="que-es">
+  <h2 class="sec"><span class="num">01</span>Qué es un plugin</h2>
+  <div class="prose">
+    <p>Los plugins viven en <code>pkg/plugins</code> (<code>hemo.plugins</code>) y se cargan al arrancar tanto en la TUI como en <code>hemo run</code>. Un plugin puede aportar tres cosas, todas opcionales:</p>
+    <ul>
+      <li><strong>Herramientas</strong> (<code>tools[]</code>): se exponen al modelo como <code>&lt;plugin&gt;.&lt;tool&gt;</code> dentro del <code>ToolRegistry</code>, con esquema JSON, política de replay y ejecución por <code>argv</code>.</li>
+      <li><strong>Comandos de paleta</strong> (<code>commands[]</code>): aparecen en <span class="pill">Ctrl+P</span> y muestran su salida en un panel con scroll.</li>
+      <li><strong>Prompt</strong> (<code>prompt</code>): texto que se añade al system prompt para enseñarle al modelo cuándo usar el plugin.</li>
+    </ul>
+    <p>Hemo añade automáticamente al prompt la lista de herramientas y comandos del plugin con su nivel de riesgo (lectura/escritura).</p>
+  </div>
+</section>
+
+<section id="cargar">
+  <h2 class="sec"><span class="num">02</span>Dónde se cargan</h2>
+  <div class="prose">
+    <div class="tablewrap"><table>
+      <thead><tr><th>Directorio</th><th>Uso</th></tr></thead>
+      <tbody>
+        <tr><td><code>./.hemo/plugins/&lt;id&gt;/plugin.json</code></td><td>Plugins por proyecto</td></tr>
+        <tr><td><code>~/.config/hemo/plugins/&lt;id&gt;/plugin.json</code></td><td>Tus plugins personales (respeta <code>XDG_CONFIG_HOME</code>)</td></tr>
+        <tr><td><code>&lt;fuente de hemo&gt;/plugins/&lt;id&gt;/plugin.json</code></td><td>Ejemplos incluidos en el repo: <code>git-diff</code> y <code>motion</code></td></tr>
+      </tbody>
+    </table></div>
+    <p>Si dos plugins registran el mismo nombre gana el último; un <code>plugin.json</code> inválido se ignora sin tumbar hemo. Los procesos hijos de los plugins usan el mismo entorno limpio que <code>bash</code> (<code>PATH</code>, <code>HOME</code>, <code>TERM</code>, <code>LANG</code>): nunca reciben claves.</p>
+  </div>
+</section>
+
+<section id="contrato">
+  <h2 class="sec"><span class="num">03</span>El contrato <code>plugin.json</code></h2>
+  <div class="prose">
+    <div class="codeblock"><div class="cb-head"><span>json</span><button class="copy" data-copy="{
+  &quot;name&quot;: &quot;mi-plugin&quot;,
+  &quot;description&quot;: &quot;para qué sirve&quot;,
+  &quot;prompt&quot;: &quot;guía que se añade al prompt de sistema (opcional)&quot;,
+  &quot;tools&quot;: [
+    {
+      &quot;name&quot;: &quot;hacer&quot;,
+      &quot;description&quot;: &quot;qué hace la herramienta&quot;,
+      &quot;parameters&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;properties&quot;: { &quot;texto&quot;: { &quot;type&quot;: &quot;string&quot; } },
+        &quot;required&quot;: [&quot;texto&quot;]
+      },
+      &quot;argv&quot;: [&quot;/bin/sh&quot;, &quot;{plugin_dir}/run.sh&quot;, &quot;{texto}&quot;],
+      &quot;replay&quot;: &quot;safe&quot;
+    }
+  ],
+  &quot;commands&quot;: [
+    { &quot;name&quot;: &quot;/mipanel&quot;, &quot;description&quot;: &quot;descripción en la paleta&quot;, &quot;argv&quot;: [&quot;git&quot;, &quot;status&quot;, &quot;--short&quot;] }
+  ]
+}">copiar</button></div><pre><code>{
+  &quot;name&quot;: &quot;mi-plugin&quot;,
+  &quot;description&quot;: &quot;para qué sirve&quot;,
+  &quot;prompt&quot;: &quot;guía que se añade al prompt de sistema (opcional)&quot;,
+  &quot;tools&quot;: [
+    {
+      &quot;name&quot;: &quot;hacer&quot;,
+      &quot;description&quot;: &quot;qué hace la herramienta&quot;,
+      &quot;parameters&quot;: {
+        &quot;type&quot;: &quot;object&quot;,
+        &quot;properties&quot;: { &quot;texto&quot;: { &quot;type&quot;: &quot;string&quot; } },
+        &quot;required&quot;: [&quot;texto&quot;]
+      },
+      &quot;argv&quot;: [&quot;/bin/sh&quot;, &quot;{plugin_dir}/run.sh&quot;, &quot;{texto}&quot;],
+      &quot;replay&quot;: &quot;safe&quot;
+    }
+  ],
+  &quot;commands&quot;: [
+    { &quot;name&quot;: &quot;/mipanel&quot;, &quot;description&quot;: &quot;descripción en la paleta&quot;, &quot;argv&quot;: [&quot;git&quot;, &quot;status&quot;, &quot;--short&quot;] }
+  ]
+}</code></pre></div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Campo</th><th>Tipo</th><th>Efecto</th></tr></thead>
+      <tbody>
+        <tr><td><code>name</code></td><td>string, obligatorio</td><td>Prefijo canónico: <code>&lt;name&gt;.&lt;tool&gt;</code>.</td></tr>
+        <tr><td><code>description</code></td><td>string, opcional</td><td>Documentación del plugin.</td></tr>
+        <tr><td><code>prompt</code></td><td>string, opcional</td><td>Se concatena al system prompt del agente.</td></tr>
+        <tr><td><code>tools[].name</code></td><td>string</td><td>Nombre de la herramienta (se namespacea con <code>name</code>).</td></tr>
+        <tr><td><code>tools[].parameters</code></td><td>JSON Schema</td><td>Esquema que ve el modelo; si se omite, <code>{"type":"object","properties":{}}</code>.</td></tr>
+        <tr><td><code>tools[].argv</code></td><td>array de strings</td><td>Programa y argumentos, ejecutados sin shell. Tokens: <code>{arg}</code> y <code>{plugin_dir}</code>.</td></tr>
+        <tr><td><code>tools[].replay</code></td><td><code>"safe"</code> | <code>"unsafe"</code></td><td><code>safe</code>: solo lectura, auto-aprobado incluso en modo <code>ask</code>. <code>unsafe</code>: pide aprobación salvo <code>--autonomous</code>.</td></tr>
+        <tr><td><code>commands[].name</code></td><td>string</td><td>Se muestra tal cual en la paleta (se le antepone <code>/</code> si falta).</td></tr>
+        <tr><td><code>commands[].argv</code></td><td>array de strings</td><td>Comando sin shell; su salida abre el panel <code>PluginView</code>.</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+<section id="ejecucion">
+  <h2 class="sec"><span class="num">04</span>Ejecución y tokens</h2>
+  <div class="prose">
+    <p>Cuando el modelo llama a <code>&lt;plugin&gt;.&lt;tool&gt;</code>, el worker busca la definición, expande <code>argv</code> con <code>subst_argv</code> y ejecuta el proceso <strong>sin shell</strong> (no hay inyección de comandos).</p>
+    <ul>
+      <li><code>{arg}</code> se sustituye por el campo homónimo del JSON de argumentos: strings tal cual; números y booleanos como literal JSON (<code>2</code>, <code>true</code>). Si falta un argumento referenciado, la herramienta devuelve un error legible.</li>
+      <li><code>{plugin_dir}</code> es la carpeta del plugin (útil para scripts propios: <code>["/bin/sh", "{plugin_dir}/render.sh", "{texto}"]</code>).</li>
+      <li>El proceso corre con el <code>cwd</code> de la sesión, timeout de 120 s y salida combinada (stdout+stderr) recortada a 64 KiB; exit≠0 o timeout marcan <code>is_error</code>.</li>
+    </ul>
+    <div class="codeblock"><div class="cb-head"><span>ejemplo mínimo: plugin.json</span><button class="copy" data-copy="{&quot;name&quot;:&quot;saludo&quot;,&quot;tools&quot;:[{&quot;name&quot;:&quot;hola&quot;,&quot;description&quot;:&quot;saluda con el nombre dado&quot;,&quot;replay&quot;:&quot;safe&quot;,
+ &quot;parameters&quot;:{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;nombre&quot;:{&quot;type&quot;:&quot;string&quot;}},&quot;required&quot;:[&quot;nombre&quot;]},
+ &quot;argv&quot;:[&quot;/bin/sh&quot;,&quot;-c&quot;,&quot;echo \&quot;hola, $1\&quot;&quot;,&quot;_&quot;,&quot;{nombre}&quot;]}]}">copiar</button></div><pre><code>{&quot;name&quot;:&quot;saludo&quot;,&quot;tools&quot;:[{&quot;name&quot;:&quot;hola&quot;,&quot;description&quot;:&quot;saluda con el nombre dado&quot;,&quot;replay&quot;:&quot;safe&quot;,
+ &quot;parameters&quot;:{&quot;type&quot;:&quot;object&quot;,&quot;properties&quot;:{&quot;nombre&quot;:{&quot;type&quot;:&quot;string&quot;}},&quot;required&quot;:[&quot;nombre&quot;]},
+ &quot;argv&quot;:[&quot;/bin/sh&quot;,&quot;-c&quot;,&quot;echo \&quot;hola, $1\&quot;&quot;,&quot;_&quot;,&quot;{nombre}&quot;]}]}</code></pre></div>
+  </div>
+</section>
+
+<section id="comandos">
+  <h2 class="sec"><span class="num">05</span>Comandos de paleta</h2>
+  <div class="prose">
+    <p>Los <code>commands[]</code> se agregan a la paleta después de los comandos base (ids 100+). Al elegirlos, la UI pide al host que ejecute su <code>argv</code> (timeout 60 s) y abre el overlay <code>PluginView</code> con la salida:</p>
+    <ul>
+      <li>La paleta filtra por título y descripción mientras escribes.</li>
+      <li>El panel tiene título, cuerpo y pie con scroll: <span class="pill">PgUp/PgDn</span> o flechas para moverse, <span class="pill">Esc</span> / <span class="pill">q</span> / <span class="pill">Enter</span> para cerrar.</li>
+      <li>Si el comando falla, el borde y el título pasan a color de error y la salida se muestra igual.</li>
+    </ul>
+    <div class="shots" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+      <figure><img src="screenshots/palette.png" alt="Paleta con /diff y /diff-stat"><figcaption>Ctrl+P lista los comandos de plugins</figcaption></figure>
+      <figure><img src="screenshots/plugin-diff.png" alt="Panel PluginView con git diff"><figcaption>/diff abre el panel con la salida</figcaption></figure>
+    </div>
+  </div>
+</section>
+
+<section id="ejemplos">
+  <h2 class="sec"><span class="num">06</span>Ejemplos incluidos</h2>
+  <div class="prose">
+    <h3>git-diff — ver cambios</h3>
+    <p>Herramientas de solo lectura (se auto-aprueban) y dos comandos de paleta. El modelo las usa para revisar el estado del repo antes de editar.</p>
+    <div class="codeblock"><div class="cb-head"><span>plugins/git-diff/plugin.json</span><button class="copy" data-copy="{
+  &quot;name&quot;: &quot;git-diff&quot;,
+  &quot;description&quot;: &quot;Ver diffs del repositorio git actual&quot;,
+  &quot;prompt&quot;: &quot;El plugin git-diff agrega herramientas de solo lectura para revisar cambios: git-diff.show (diff completo del working tree), git-diff.stat (resumen) y git-diff.file (diff de un archivo). En la TUI, la paleta (Ctrl+P) tiene /diff y /diff-stat.&quot;,
+  &quot;tools&quot;: [
+    {&quot;name&quot;: &quot;show&quot;, &quot;description&quot;: &quot;Muestra el diff completo del working tree (git diff).&quot;,
+     &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;], &quot;replay&quot;: &quot;safe&quot;},
+    {&quot;name&quot;: &quot;stat&quot;, &quot;description&quot;: &quot;Resumen de cambios (git diff --stat).&quot;,
+     &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;, &quot;--stat&quot;], &quot;replay&quot;: &quot;safe&quot;},
+    {&quot;name&quot;: &quot;file&quot;, &quot;description&quot;: &quot;Diff de un archivo concreto.&quot;,
+     &quot;parameters&quot;: {&quot;type&quot;: &quot;object&quot;, &quot;properties&quot;: {&quot;path&quot;: {&quot;type&quot;: &quot;string&quot;}}, &quot;required&quot;: [&quot;path&quot;]},
+     &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;, &quot;--&quot;, &quot;{path}&quot;], &quot;replay&quot;: &quot;safe&quot;}
+  ],
+  &quot;commands&quot;: [
+    {&quot;name&quot;: &quot;/diff&quot;, &quot;description&quot;: &quot;ver el diff del repo en un panel&quot;, &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;]},
+    {&quot;name&quot;: &quot;/diff-stat&quot;, &quot;description&quot;: &quot;resumen de cambios (--stat)&quot;, &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;, &quot;--stat&quot;]}
+  ]
+}">copiar</button></div><pre><code>{
+  &quot;name&quot;: &quot;git-diff&quot;,
+  &quot;description&quot;: &quot;Ver diffs del repositorio git actual&quot;,
+  &quot;prompt&quot;: &quot;El plugin git-diff agrega herramientas de solo lectura para revisar cambios: git-diff.show (diff completo del working tree), git-diff.stat (resumen) y git-diff.file (diff de un archivo). En la TUI, la paleta (Ctrl+P) tiene /diff y /diff-stat.&quot;,
+  &quot;tools&quot;: [
+    {&quot;name&quot;: &quot;show&quot;, &quot;description&quot;: &quot;Muestra el diff completo del working tree (git diff).&quot;,
+     &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;], &quot;replay&quot;: &quot;safe&quot;},
+    {&quot;name&quot;: &quot;stat&quot;, &quot;description&quot;: &quot;Resumen de cambios (git diff --stat).&quot;,
+     &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;, &quot;--stat&quot;], &quot;replay&quot;: &quot;safe&quot;},
+    {&quot;name&quot;: &quot;file&quot;, &quot;description&quot;: &quot;Diff de un archivo concreto.&quot;,
+     &quot;parameters&quot;: {&quot;type&quot;: &quot;object&quot;, &quot;properties&quot;: {&quot;path&quot;: {&quot;type&quot;: &quot;string&quot;}}, &quot;required&quot;: [&quot;path&quot;]},
+     &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;, &quot;--&quot;, &quot;{path}&quot;], &quot;replay&quot;: &quot;safe&quot;}
+  ],
+  &quot;commands&quot;: [
+    {&quot;name&quot;: &quot;/diff&quot;, &quot;description&quot;: &quot;ver el diff del repo en un panel&quot;, &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;]},
+    {&quot;name&quot;: &quot;/diff-stat&quot;, &quot;description&quot;: &quot;resumen de cambios (--stat)&quot;, &quot;argv&quot;: [&quot;git&quot;, &quot;diff&quot;, &quot;--stat&quot;]}
+  ]
+}</code></pre></div>
+    <h3>motion — crear animaciones</h3>
+    <p>Convierte un texto en una animación HTML autocontenida (CSS keyframes, sin dependencias) en <code>animations/&lt;slug&gt;.html</code>. Para tu motor propio (Manim, HyperFrames, Remotion…) cambia el <code>argv</code> o edita <code>render.sh</code>.</p><div class="shots" style="grid-template-columns:minmax(0,420px)"><figure><img src="screenshots/plugin-motion.png" alt="Fotograma de la animación generada por motion.render"><figcaption>motion.render → animations/hola-hemo-plugins.html</figcaption></figure></div>
+    <div class="codeblock"><div class="cb-head"><span>plugins/motion/plugin.json</span><button class="copy" data-copy="{
+  &quot;name&quot;: &quot;motion&quot;,
+  &quot;description&quot;: &quot;Animaciones HTML autocontenidas a partir de texto&quot;,
+  &quot;prompt&quot;: &quot;El plugin motion agrega la herramienta motion.render: convierte un texto en una animación HTML autocontenida y devuelve la ruta del archivo generado.&quot;,
+  &quot;tools&quot;: [
+    {&quot;name&quot;: &quot;render&quot;, &quot;description&quot;: &quot;Crea una animación HTML autocontenida a partir de un texto y devuelve la ruta.&quot;,
+     &quot;parameters&quot;: {&quot;type&quot;: &quot;object&quot;, &quot;properties&quot;: {&quot;text&quot;: {&quot;type&quot;: &quot;string&quot;, &quot;description&quot;: &quot;texto principal de la animación&quot;}}, &quot;required&quot;: [&quot;text&quot;]},
+     &quot;argv&quot;: [&quot;/bin/sh&quot;, &quot;{plugin_dir}/render.sh&quot;, &quot;{text}&quot;], &quot;replay&quot;: &quot;unsafe&quot;}
+  ]
+}">copiar</button></div><pre><code>{
+  &quot;name&quot;: &quot;motion&quot;,
+  &quot;description&quot;: &quot;Animaciones HTML autocontenidas a partir de texto&quot;,
+  &quot;prompt&quot;: &quot;El plugin motion agrega la herramienta motion.render: convierte un texto en una animación HTML autocontenida y devuelve la ruta del archivo generado.&quot;,
+  &quot;tools&quot;: [
+    {&quot;name&quot;: &quot;render&quot;, &quot;description&quot;: &quot;Crea una animación HTML autocontenida a partir de un texto y devuelve la ruta.&quot;,
+     &quot;parameters&quot;: {&quot;type&quot;: &quot;object&quot;, &quot;properties&quot;: {&quot;text&quot;: {&quot;type&quot;: &quot;string&quot;, &quot;description&quot;: &quot;texto principal de la animación&quot;}}, &quot;required&quot;: [&quot;text&quot;]},
+     &quot;argv&quot;: [&quot;/bin/sh&quot;, &quot;{plugin_dir}/render.sh&quot;, &quot;{text}&quot;], &quot;replay&quot;: &quot;unsafe&quot;}
+  ]
+}</code></pre></div>
+    <div class="codeblock"><div class="cb-head"><span>plugins/motion/render.sh (extracto)</span><button class="copy" data-copy="#!/bin/sh
+# motion.render — animación HTML autocontenida a partir de un texto
+set -eu
+text=&quot;${1:?falta el texto}&quot;
+slug=$(printf &#x27;%s&#x27; &quot;$text&quot; | tr &#x27;[:upper:]&#x27; &#x27;[:lower:]&#x27; | tr -c &#x27;a-z0-9\n&#x27; &#x27;-&#x27; | tr -s &#x27;-&#x27; | cut -c1-40)
+mkdir -p animations
+file=&quot;animations/${slug:-animacion}.html&quot;
+# … escribe el HTML con &lt;span&gt; por palabra y @keyframes rise (opacidad + translateY)
+printf &#x27;animación creada: %s\n&#x27; &quot;$file&quot;">copiar</button></div><pre><code>#!/bin/sh
+# motion.render — animación HTML autocontenida a partir de un texto
+set -eu
+text=&quot;${1:?falta el texto}&quot;
+slug=$(printf &#x27;%s&#x27; &quot;$text&quot; | tr &#x27;[:upper:]&#x27; &#x27;[:lower:]&#x27; | tr -c &#x27;a-z0-9\n&#x27; &#x27;-&#x27; | tr -s &#x27;-&#x27; | cut -c1-40)
+mkdir -p animations
+file=&quot;animations/${slug:-animacion}.html&quot;
+# … escribe el HTML con &lt;span&gt; por palabra y @keyframes rise (opacidad + translateY)
+printf &#x27;animación creada: %s\n&#x27; &quot;$file&quot;</code></pre></div>
+  </div>
+</section>
+<section id="crear">
+  <h2 class="sec"><span class="num">07</span>Crear uno en 3 pasos</h2>
+  <div class="prose">
+    <div class="codeblock"><div class="cb-head"><span>sh</span><button class="copy" data-copy="mkdir -p ~/.config/hemo/plugins/saludo
+cat &gt; ~/.config/hemo/plugins/saludo/plugin.json &lt;&lt;&#x27;JSON&#x27;
+{
+  &quot;name&quot;: &quot;saludo&quot;,
+  &quot;prompt&quot;: &quot;Cuando el usuario lo pida usa saludo.hola.&quot;,
+  &quot;tools&quot;: [
+    {&quot;name&quot;: &quot;hola&quot;, &quot;description&quot;: &quot;saluda con el nombre dado&quot;, &quot;replay&quot;: &quot;safe&quot;,
+     &quot;parameters&quot;: {&quot;type&quot;: &quot;object&quot;, &quot;properties&quot;: {&quot;nombre&quot;: {&quot;type&quot;: &quot;string&quot;}}, &quot;required&quot;: [&quot;nombre&quot;]},
+     &quot;argv&quot;: [&quot;/bin/sh&quot;, &quot;-c&quot;, &quot;echo \&quot;hola, $1\&quot;&quot;, &quot;_&quot;, &quot;{nombre}&quot;]}
+  ]
+}
+JSON">copiar</button></div><pre><code>mkdir -p ~/.config/hemo/plugins/saludo
+cat &gt; ~/.config/hemo/plugins/saludo/plugin.json &lt;&lt;&#x27;JSON&#x27;
+{
+  &quot;name&quot;: &quot;saludo&quot;,
+  &quot;prompt&quot;: &quot;Cuando el usuario lo pida usa saludo.hola.&quot;,
+  &quot;tools&quot;: [
+    {&quot;name&quot;: &quot;hola&quot;, &quot;description&quot;: &quot;saluda con el nombre dado&quot;, &quot;replay&quot;: &quot;safe&quot;,
+     &quot;parameters&quot;: {&quot;type&quot;: &quot;object&quot;, &quot;properties&quot;: {&quot;nombre&quot;: {&quot;type&quot;: &quot;string&quot;}}, &quot;required&quot;: [&quot;nombre&quot;]},
+     &quot;argv&quot;: [&quot;/bin/sh&quot;, &quot;-c&quot;, &quot;echo \&quot;hola, $1\&quot;&quot;, &quot;_&quot;, &quot;{nombre}&quot;]}
+  ]
+}
+JSON</code></pre></div>
+    <p>Reinicia <code>hemo</code> (o corre <code>hemo run</code>) y pídeselo al agente: <em>“usa saludo.hola con nombre Hendry”</em>. Para un comando de paleta agrega <code>"commands": [{"name": "/saludo", "description": "…", "argv": [...]}]</code>.</p>
+    <div class="note accent"><b>Probar sin reiniciar:</b> <code>hemo run -p "usa saludo.hola con nombre Hendry" --autonomous</code> carga los plugins al arrancar y ejecuta la herramienta real.</div>
+  </div>
+</section>
+
+<section id="niveles">
+  <h2 class="sec"><span class="num">08</span>Niveles de extensión</h2>
+  <div class="prose">
+    <div class="tablewrap"><table>
+      <thead><tr><th>Nivel</th><th>Qué cambias</th><th>Cómo</th><th>Recompila</th></tr></thead>
+      <tbody>
+        <tr><td><strong>0 · config</strong></td><td>tema, acento, modelo, base_url</td><td><code>~/.config/hemo/config.json</code> o flags</td><td>No</td></tr>
+        <tr><td><strong>1 · plugins</strong></td><td>tools, comandos de paleta, prompt</td><td>carpeta con <code>plugin.json</code></td><td>No</td></tr>
+        <tr><td><strong>2 · auto-mejora</strong></td><td>la TUI, el loop, las tools, el CLI</td><td>el agente edita el checkout y corre <code>hemo build</code> (check+tests+release, backup <code>.prev</code>)</td><td>Sí (~10–60 s)</td></tr>
+        <tr><td><strong>3 · paquete Blood</strong></td><td>paneles/widgets propios en la TUI, tools nativas</td><td>paquete en <code>pkg/</code> + registro + <code>hemo build</code></td><td>Sí</td></tr>
+        <tr><td><strong>4 · MCP</strong></td><td>herramientas de servidores externos</td><td>roadmap: cliente MCP stdio en <code>pkg/plugins</code></td><td>—</td></tr>
+      </tbody>
+    </table></div>
+  </div>
+</section>
+
+<section id="limites">
+  <h2 class="sec"><span class="num">09</span>Límites y siguiente paso</h2>
+  <div class="prose">
+    <ul>
+      <li>Los comandos de paleta se ejecutan síncronos en el hilo de UI (aptos para <code>git diff</code>, listas, consultas cortas) y muestran texto plano en el overlay; no hay stdin interactivo para una tool.</li>
+      <li>Sin hooks todavía (<code>on_submit</code>, <code>after_tool</code>, <code>on_turn_end</code>), ni manifiestos TOML/MD, ni previews gráficas en la TUI (para una animación, el plugin devuelve la ruta y la abres en el navegador).</li>
+      <li>Las tools de plugin son de alcance por proceso: cada ejecución arranca el binario del <code>argv</code> (no hay estado vivo entre llamadas; usa archivos si lo necesitas).</li>
+      <li>Si necesitas un <strong>panel TUI nativo</strong> (widgets, colores por línea, visor de imágenes), hoy se hace en el nivel 3: paquete Blood + registro + <code>hemo build</code>.</li>
+    </ul>
+    <p>La hoja de ruta completa de extensión está en <a class="link" href="https://github.com/HendryAvila/hemo/blob/main/docs/EXTENDING.md">EXTENDING.md</a>; el contrato en crudo, en <a class="link" href="https://github.com/HendryAvila/hemo/blob/main/docs/PLUGINS.md">PLUGINS.md</a>.</p>
+  </div>
+</section>
+
+    <hr class="rule">
+  </main>
+</div>
+<footer>
+  <div class="wrap">
+    <span>hemo — harness agéntico nativo en <a href="https://github.com/anomalyco/blood">Blood</a> · MIT © Hendry Avila</span>
+    <span><a href="https://github.com/HendryAvila/hemo">Repositorio</a> · <a href="/hemo/PLUGINS.md">PLUGINS.md</a> · <a href="/hemo/EXTENDING.md">EXTENDING.md</a> · <a href="/hemo/PLAN.md">PLAN.md</a></span>
+  </div>
+</footer>
+</body>
+</html>
