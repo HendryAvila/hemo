@@ -1,10 +1,4 @@
 Workspace {
-    members: ["pkg/*", "app/*"]
+    members: ["pkg/*", "app/*", "vendor/*"]
     toolchain: "0.0.22"
-    grants: [
-        Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
-    ]
 }

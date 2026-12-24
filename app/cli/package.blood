@@ -5,12 +5,12 @@ Package {
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "http.tls", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "hemo.core" }
         Dep { name: "hemo.provider", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "hemo.stdtools", caps: [.Env, .Fs, .Process] }
         Dep { name: "hemo.tui", caps: [.Env] }
-        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", caps: [.Env], allow_ffi: true }
     ]
 }

@@ -3,7 +3,7 @@ Package {
     version: "0.3.0"
     caps: [.Env]
     deps: [
-        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", caps: [.Env], allow_ffi: true }
         Dep { name: "hemo.core" }
     ]
 }

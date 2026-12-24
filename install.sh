@@ -82,9 +82,11 @@ else
   mv "$first" "$DATA_DIR/src/repo"
 fi
 
-say "→ resolviendo dependencias de Blood (pkg fetch)"
-( cd "$DATA_DIR/src/repo" && "$BLOOD" pkg fetch ) \
-  || fail "no se pudieron descargar las dependencias de Blood (revisa la red)"
+if [ -f "$DATA_DIR/src/repo/package.lock" ] && grep -q "url:" "$DATA_DIR/src/repo/package.lock" 2>/dev/null; then
+  say "→ resolviendo dependencias de Blood (pkg fetch)"
+  ( cd "$DATA_DIR/src/repo" && "$BLOOD" pkg fetch ) \
+    || fail "no se pudieron descargar las dependencias de Blood (revisa la red)"
+fi
 
 say "→ compilando hemo (1–3 min la primera vez)"
 ( cd "$DATA_DIR/src/repo" && "$BLOOD" build --release hemo.cli.main -o "$DATA_DIR/src/hemo" ) \

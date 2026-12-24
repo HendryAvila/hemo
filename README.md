@@ -42,17 +42,20 @@ sh install.sh
 ```
 
 El script instala el toolchain oficial de Blood 0.0.22 (tarball de release de `anomalyco/blood` en
-GitHub, verificado por SHA-256) en `~/.local/share/hemo/`, resuelve dependencias con `blood pkg fetch`,
-compila `hemo` con `blood build --release` y deja el binario en `~/.local/bin/hemo`. El propio script
-se puede leer antes de ejecutarlo. Variables opcionales: `PREFIX`, `BLOOD_BIN`, `HEMO_REF`.
+GitHub, verificado por SHA-256) en `~/.local/share/hemo/`, compila `hemo` con `blood build --release`
+y deja el binario en `~/.local/bin/hemo`. El propio script se puede leer antes de ejecutarlo.
+Variables opcionales: `PREFIX`, `BLOOD_BIN`, `HEMO_REF`.
+
+Las dependencias de Blood (`tui`, `http`, `tls`, …) están **vendorizadas en [`vendor/`](vendor/)**:
+la compilación no necesita red ni `git` (útil en redes corporativas que bloquean `git clone`).
+
 
 Desde el código:
 
 ```sh
 git clone https://github.com/HendryAvila/hemo && cd hemo
 # requiere blood 0.0.22 en el PATH (https://github.com/anomalyco/blood/releases)
-blood pkg fetch                             # baja las dependencias (tui, http, …)
-blood test                                  # 21 tests, sin red
+blood test                                  # 21 tests, sin red (deps vendorizadas en vendor/)
 blood build --release hemo.cli.main -o target/hemo
 ```
 
