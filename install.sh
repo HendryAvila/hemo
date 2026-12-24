@@ -55,16 +55,32 @@ if ! BLOOD=$(find_blood); then
 fi
 say "→ Blood: $("$BLOOD" --version 2>/dev/null || echo "$BLOOD")"
 
-say "→ descargando hemo ($REF)"
 rm -rf "$DATA_DIR/src"
-mkdir -p "$DATA_DIR/src"
-curl -fsSL "https://github.com/$REPO/archive/refs/heads/$REF.tar.gz" -o "$DATA_DIR/src/src.tar.gz" \
-  || fail "no se pudo descargar el código de $REPO"
-tar -xzf "$DATA_DIR/src/src.tar.gz" -C "$DATA_DIR/src" || fail "no se pudo extraer el código"
-rm -f "$DATA_DIR/src/src.tar.gz"
-first=$(find "$DATA_DIR/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-[ -n "$first" ] || fail "no se encontró el directorio del código"
-mv "$first" "$DATA_DIR/src/repo"
+mkdir -p "$DATA_DIR/src/repo"
+
+# If the script runs inside a checkout of the hemo repository (git clone), use it
+# instead of downloading a second copy.
+local_src=""
+if [ -f "./workspace.blood" ] && [ -f "./app/cli/main.blood" ]; then local_src="$PWD"; fi
+if [ -z "$local_src" ] && [ -n "${0:-}" ] && [ "$0" != "sh" ] && [ "$0" != "-sh" ] && [ -f "$0" ]; then
+  here=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)
+  if [ -n "$here" ] && [ -f "$here/workspace.blood" ]; then local_src="$here"; fi
+fi
+
+if [ -n "$local_src" ]; then
+  say "→ usando el checkout local: $local_src"
+  tar -C "$local_src" --exclude .git --exclude .blood --exclude target -cf - . | tar -C "$DATA_DIR/src/repo" -xf - \
+    || fail "no se pudo copiar el checkout local"
+else
+  say "→ descargando hemo ($REF)"
+  curl -fsSL "https://github.com/$REPO/archive/refs/heads/$REF.tar.gz" -o "$DATA_DIR/src/src.tar.gz" \
+    || fail "no se pudo descargar el código de $REPO"
+  tar -xzf "$DATA_DIR/src/src.tar.gz" -C "$DATA_DIR/src" || fail "no se pudo extraer el código"
+  rm -f "$DATA_DIR/src/src.tar.gz"
+  first=$(find "$DATA_DIR/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+  [ -n "$first" ] || fail "no se encontró el directorio del código"
+  mv "$first" "$DATA_DIR/src/repo"
+fi
 
 say "→ resolviendo dependencias de Blood (pkg fetch)"
 ( cd "$DATA_DIR/src/repo" && "$BLOOD" pkg fetch ) \
