@@ -56,7 +56,7 @@ fi
 say "→ Blood: $("$BLOOD" --version 2>/dev/null || echo "$BLOOD")"
 
 rm -rf "$DATA_DIR/src"
-mkdir -p "$DATA_DIR/src/repo"
+mkdir -p "$DATA_DIR/src"
 
 # If the script runs inside a checkout of the hemo repository (git clone), use it
 # instead of downloading a second copy.
@@ -69,6 +69,7 @@ fi
 
 if [ -n "$local_src" ]; then
   say "→ usando el checkout local: $local_src"
+  mkdir -p "$DATA_DIR/src/repo"
   tar -C "$local_src" --exclude .git --exclude .blood --exclude target -cf - . | tar -C "$DATA_DIR/src/repo" -xf - \
     || fail "no se pudo copiar el checkout local"
 else
