@@ -426,6 +426,20 @@ priv fn LoopState.apply_steers(mut s: LoopState) {
     }
 }
 
+/// Begin a new user request from idle (TUI/REPL): push the message and re-enter the loop.
+pub fn LoopState.submit(mut s: LoopState, move text: str) {
+    s.session.push_user(text)
+    if s.phase == .Done || s.phase == .Failed {
+        s.phase = .NeedModel
+        s.turn = 0
+        s.approved = false
+        s.calls = []
+        s.idx = 0
+        s.error = ""
+        s.reason = .Other
+    }
+}
+
 pub fn LoopState.set_mode(mut s: LoopState, mode: PermissionMode) {
     s.mode = mode
 }
@@ -575,4 +589,27 @@ test "read-only mode denies unsafe tools without asking" {
         }
         _ => fail std.NotFound {}
     }
+}
+
+test "submit restarts a finished loop for the next user request" {
+    let sess = Session.new("s1", "opencode", "m")
+    let registry = ToolRegistry.new()
+    let st = LoopState.new(sess, 4, .Ask)
+    st.submit("uno")
+    let a1 = st.next_action(registry)
+    assert a1 is .CallModel { turn: t1 } && t1 == 1
+    st.feed_model_event(ModelEvent.TextDelta("hola"))
+    st.feed_model_end()
+    match st.next_action(registry) {
+        .Done { .. } => (),
+        _ => fail std.NotFound {},
+    }
+    match st.next_action(registry) {
+        .Done { .. } => (),
+        _ => fail std.NotFound {},
+    }
+    st.submit("dos")
+    let a4 = st.next_action(registry)
+    assert a4 is .CallModel { turn: t2 } && t2 == 1
+    assert st.session.messages.len() == 3
 }

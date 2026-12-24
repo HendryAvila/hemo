@@ -378,7 +378,7 @@ fn tui_worker(
         let cmd = std.sync.Channel.recv(cmd_ch) ?? hemo.tui.WorkerCmd.Shutdown
         match cmd {
             .Submit { text } => {
-                st.session.push_user(text)
+                st.submit(text)
                 let _ = tui_run_turn(mut st, registry, cmd_ch, ui_ch, waker, base_url, key, model, cwd, env, allow_local)
             }
             .Steer { text } => st.steer(text),
