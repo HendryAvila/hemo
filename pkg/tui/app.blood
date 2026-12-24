@@ -902,6 +902,16 @@ fn login_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
     .None
 }
 
+fn paste_bytes(raw: [u8], span: std.bytes.Span) -> str {
+    let off = span.off.to_u64()
+    let len = span.len.to_u64()
+    let end = off + len
+    if off > end || end > raw.len() {
+        return "".clone()
+    }
+    std.text.from_utf8_lossy(raw[off..end])
+}
+
 pub fn on_event(mut s: AppState, ev: terminal.Event, raw: [u8]) -> tui.Action {
     let _ = raw
     // 1. Approval modal
@@ -918,6 +928,39 @@ pub fn on_event(mut s: AppState, ev: terminal.Event, raw: [u8]) -> tui.Action {
             return .Redraw
         }
         return .None
+    }
+    // 1b. Bracketed paste (Cmd+V / Ctrl+Shift+V in the terminal)
+    if ev is terminal.Event.Paste { span } {
+        if s.overlay is .Login {
+            if s.auth_validating {
+                return .None
+            }
+            let txt = paste_bytes(raw, span)
+            if txt.len() == 0u64 {
+                return .None
+            }
+            let _ = s.login_input.paste(txt)
+            s.login_error = ""
+            return .Redraw
+        }
+        if s.overlay is .Palette {
+            let txt = paste_bytes(raw, span)
+            if txt.len() == 0u64 {
+                return .None
+            }
+            let _ = s.palette_query.paste(txt)
+            s.palette_sel = 0u64
+            return .Redraw
+        }
+        if s.overlay is .Help {
+            return .None
+        }
+        let txt = paste_bytes(raw, span)
+        if txt.len() == 0u64 {
+            return .None
+        }
+        let _ = s.composer.paste(txt)
+        return .Redraw
     }
     // 2. Overlays
     if s.overlay is .Login {
@@ -1217,4 +1260,28 @@ test "guest welcome shows the login hint and empty-key login is rejected" {
     assert on_event(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"") is .Redraw
     assert s.login_error.len() > 0u64
     assert s.outbox.len() == 0
+}
+
+test "paste events fill the login input (masked) and the composer" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    s.set_auth(false, "")
+    s.overlay = .Login
+    let raw = b"sk-pasted-123"
+    let ev = terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: 13u32 } }
+    assert on_event(mut s, ev, raw) is .Redraw
+    assert s.login_input.text() == "sk-pasted-123"
+    let app = tui.TestApp.new<Msg>(90u16, 30u16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("•••••••••••••")
+    assert !app.contains("sk-pasted")
+    s.overlay = .Closed
+    s.login_input.clear()
+    let ev2 = terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: 5u32 } }
+    assert on_event(mut s, ev2, b"hola\n") is .Redraw
+    assert s.composer.text() == "hola\n"
+    // paste while the approval modal is open is ignored
+    s.approval = Option.Some(Approval { call_id: "c1".clone(), name: "bash".clone(), args_json: "{}".clone() })
+    s.composer.clear()
+    assert on_event(mut s, ev2, b"x    ") is .None
+    assert s.composer.text() == ""
 }
