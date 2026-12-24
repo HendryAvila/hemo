@@ -133,6 +133,73 @@ pub fn parse_chunk(data: str) -> Vec<hemo.core.ModelEvent> fails { std.json.Bad 
     out
 }
 
+/// Build the models URL (`GET /models`) from a base URL.
+pub fn models_url(base_url: str) -> str {
+    if base_url.ends_with("/") {
+        "${base_url}models"
+    } else {
+        "${base_url}/models"
+    }
+}
+
+@derive(std.Show)
+pub struct KeyCheck {
+    pub ok: bool,
+    pub status: u16,
+    pub message: str,
+}
+
+/// Validate an API key against `GET {base_url}/models`. Never returns the key.
+pub fn verify_key(base_url: str, api_key: str, session_id: str, allow_local: bool) -> KeyCheck
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let tok = cancel.token()
+    let cfg = http.StreamConfig { allow_http: allow_local, allow_private_ips: allow_local }
+    let res: KeyCheck = try {
+        let base = http.ClientRequest.get(models_url(base_url))
+            .with_header("Accept", "application/json")?
+            .with_header("User-Agent", "hemo/0.5.0")?
+            .with_bearer(api_key)?
+        let req = if base_url.contains("opencode.ai/") {
+            base.with_header("x-opencode-session", session_id)?
+        } else {
+            base
+        }
+        let stream = http.HttpStream.open_with_cancel(req, cfg, tok)?
+        let status = stream.status()
+        let body = if status >= 200u16 && status < 300u16 {
+            "".clone()
+        } else {
+            stream.read_all_text() ?? ""
+        }
+        http.HttpStream.close(move stream)
+        let ok = status >= 200u16 && status < 300u16
+        let msg = if ok {
+            "".clone()
+        } else if status == 401u16 || status == 403u16 {
+            "API key rechazada (HTTP ${status})".clone()
+        } else if status >= 300u16 && status < 400u16 {
+            "el servidor redirigió la petición (HTTP ${status})".clone()
+        } else {
+            "el proveedor respondió HTTP ${status}: ${clip_text(body, 120u64)}".clone()
+        }
+        KeyCheck { ok: ok, status: status, message: msg }
+    } catch {
+        err => KeyCheck { ok: false, status: 0u16, message: "no se pudo conectar con el proveedor (revisa la URL y la API key)".clone() },
+    }
+    res
+}
+
+fn clip_text(s: str, max: u64) -> str {
+    if s.len() <= max {
+        s.clone()
+    } else {
+        let b = s.floor_char_boundary(max)
+        "${s[0..b]}…"
+    }
+}
+
 /// Build the chat-completions URL from a base URL like `https://opencode.ai/zen/go/v1`.
 pub fn endpoint(base_url: str) -> str {
     if base_url.ends_with("/") {

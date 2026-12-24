@@ -5,11 +5,13 @@ struct Palette {
     bar: tui.Color,
     sunken: tui.Color,
     panel: tui.Color,
+    sel: tui.Color,
     text: tui.Color,
     quiet: tui.Color,
     faint: tui.Color,
     accent: tui.Color,
     ok: tui.Color,
+    warn: tui.Color,
     err: tui.Color,
     border: tui.Color,
 }
@@ -17,67 +19,90 @@ struct Palette {
 fn palette(light: bool) -> Palette {
     if light {
         Palette {
-            bg: tui.Color.hex(0xfaf9f7),
-            bar: tui.Color.hex(0xf1efeb),
-            sunken: tui.Color.hex(0xf3f1ec),
+            bg: tui.Color.hex(0xf8f7f4),
+            bar: tui.Color.hex(0xefede8),
+            sunken: tui.Color.hex(0xf2f0eb),
             panel: tui.Color.hex(0xffffff),
-            text: tui.Color.hex(0x1c1b1a),
-            quiet: tui.Color.hex(0x6b6862),
-            faint: tui.Color.hex(0x9c988f),
-            accent: tui.Color.hex(0xb4443a),
-            ok: tui.Color.hex(0x3f7a4e),
-            err: tui.Color.hex(0xb23a32),
-            border: tui.Color.hex(0xdedad2),
+            sel: tui.Color.hex(0xe6e3dc),
+            text: tui.Color.hex(0x1b1d22),
+            quiet: tui.Color.hex(0x5c6069),
+            faint: tui.Color.hex(0x858a94),
+            accent: tui.Color.hex(0xc2413b),
+            ok: tui.Color.hex(0x2e7d4b),
+            warn: tui.Color.hex(0x9a6700),
+            err: tui.Color.hex(0xc62828),
+            border: tui.Color.hex(0xd8d5ce),
         }
     } else {
         Palette {
-            bg: tui.Color.hex(0x0f0f10),
-            bar: tui.Color.hex(0x17171a),
-            sunken: tui.Color.hex(0x141416),
-            panel: tui.Color.hex(0x1b1b1f),
-            text: tui.Color.hex(0xe8e6e3),
-            quiet: tui.Color.hex(0x9a9894),
-            faint: tui.Color.hex(0x6b6966),
-            accent: tui.Color.hex(0xd05c52),
-            ok: tui.Color.hex(0x7fb58a),
-            err: tui.Color.hex(0xe07a72),
-            border: tui.Color.hex(0x26262b),
+            bg: tui.Color.hex(0x0d0e11),
+            bar: tui.Color.hex(0x13151a),
+            sunken: tui.Color.hex(0x101216),
+            panel: tui.Color.hex(0x171a21),
+            sel: tui.Color.hex(0x1e222b),
+            text: tui.Color.hex(0xe6e7ea),
+            quiet: tui.Color.hex(0x8b909a),
+            faint: tui.Color.hex(0x5a606c),
+            accent: tui.Color.hex(0xe06c65),
+            ok: tui.Color.hex(0x6ec08a),
+            warn: tui.Color.hex(0xd9a85f),
+            err: tui.Color.hex(0xf07178),
+            border: tui.Color.hex(0x232730),
         }
     }
 }
 
+fn pad_inset(s: AppState) -> tui.Insets {
+    let p = content_pad(s.viewport_w)
+    let p8: u8 = if p > 60u64 { 60u8 } else { p.to_u8() }
+    tui.Insets { left: p8, right: p8 }
+}
+
 fn draw_bar(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
-    let spin = if s.busy {
-        tui.kit.spinner_glyph((v.now() / 110_000_000u64) % 8u64)
-    } else {
-        "·".clone()
-    }
-    let steer_txt = if s.steer_count > 0u32 { "  steer x${s.steer_count}" } else { "" }
-    let right = "${spin}  ${mode_label(s.mode)}${steer_txt}  ${s.total_tokens} tok"
+    let spin = tui.kit.spinner_glyph((v.now() / 110_000_000u64) % 8u64)
     v.row_keyed("bar", width: .Fill, height: .fixed(1u16), background: pal.bar,
-        padding: tui.Insets { left: 2u8, right: 2u8 }, justify: .SpaceBetween) { v =>
-        v.row(gap: 1u8) { v =>
+        padding: pad_inset(s), justify: .SpaceBetween) { v =>
+        v.row(gap: 2u8) { v =>
             v.text("hemo", foreground: pal.accent, bold: true)
-            v.text("·", foreground: pal.faint)
             v.text_untrusted(s.model, foreground: pal.quiet)
-            v.text("·", foreground: pal.faint)
-            v.text(s.session_short, foreground: pal.quiet)
+            v.text(s.session_short, foreground: pal.faint)
         }
-        v.text(right, foreground: if s.mode == 2u8 { pal.accent } else { pal.quiet })
+        v.row(gap: 2u8) { v =>
+            if s.busy {
+                v.text(spin, foreground: pal.accent)
+            }
+            let mc = if s.mode == 2u8 { pal.accent } else { pal.quiet }
+            v.text(mode_label(s.mode), foreground: mc)
+            v.text("${fmt_tokens(s.total_tokens)} tok", foreground: pal.quiet)
+        }
     }
 }
 
 fn draw_welcome(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
-    v.col_keyed("welcome", width: .Fill, height: .Fill, justify: .Center, align: .Center, gap: 1u8) { v =>
+    v.col_keyed("welcome", width: .Fill, height: .Fill, align: .Start, gap: 1u8,
+        padding: tui.Insets { top: 1u8 }) { v =>
         v.text("hemo", foreground: pal.accent, bold: true)
-        v.text("harness agéntico · ${s.model}", foreground: pal.quiet)
-        v.text("escribe un mensaje y pulsa Enter · Ctrl+P para comandos", foreground: pal.faint)
+        v.row(gap: 1u8) { v =>
+            v.text_untrusted(s.model, foreground: pal.quiet)
+            v.text("· OpenCode Go", foreground: pal.faint)
+        }
+        v.row(gap: 2u8) { v =>
+            v.text("Enter", foreground: pal.quiet, bold: true)
+            v.text("enviar", foreground: pal.faint)
+            v.text("Ctrl+P", foreground: pal.quiet, bold: true)
+            v.text("comandos", foreground: pal.faint)
+            v.text("/login", foreground: pal.quiet, bold: true)
+            v.text("cuenta", foreground: pal.faint)
+        }
+        if !s.auth_present {
+            v.text(s.auth_message, foreground: pal.warn, wrap: true, width: .Fill)
+        }
     }
 }
 
 fn draw_transcript(mut v: tui.View<Msg>, s: AppState, pal: Palette, h: i64) {
     v.col_keyed("transcript", width: .Fill, height: .fixed(h.to_u16()), clip: true,
-        padding: tui.Insets { left: 2u8, right: 2u8 }) { v =>
+        padding: pad_inset(s), gap: 0u8) { v =>
         if s.blocks.len() == 0u64 {
             draw_welcome(mut v, s, pal)
         } else {
@@ -102,21 +127,53 @@ fn draw_transcript(mut v: tui.View<Msg>, s: AppState, pal: Palette, h: i64) {
 fn tool_header(mut v: tui.View<Msg>, s: AppState, idx: u64, pal: Palette) {
     let streaming = s.blocks[idx].streaming
     let failed = s.blocks[idx].is_error
-    let glyph = if streaming { "◌".clone() } else if failed { "✖".clone() } else { "✓".clone() }
+    let spin = tui.kit.spinner_glyph((v.now() / 110_000_000u64) % 8u64)
+    let glyph = if streaming { spin } else if failed { "✗".clone() } else { "✓".clone() }
     let color = if failed { pal.err } else if streaming { pal.quiet } else { pal.ok }
-    let meta = clip(s.blocks[idx].meta, 60u64)
+    let meta = clip(s.blocks[idx].meta.clone(), 90u64)
     let dur = s.blocks[idx].duration_ms
     let title = s.blocks[idx].title.clone()
     v.row_keyed("h", width: .Fill, height: .fixed(1u16), gap: 1u8) { v =>
         v.text(glyph, foreground: color)
         v.text(title, foreground: pal.text, bold: true)
+        if meta.len() > 0u64 {
+            v.text(meta, foreground: pal.quiet, width: .Fill)
+        } else {
+            v.spacer(.Fill, .Hug)
+        }
         if dur > 0u64 {
-            v.text_with_suffix("·", " ${meta} · ${dur}ms", foreground: pal.quiet)
-        } else if meta.len() > 0u64 {
-            v.text_with_suffix("·", " ${meta}", foreground: pal.quiet)
+            v.text("${dur}ms", foreground: pal.faint)
         }
     }
     v.on_click(Msg.ToggleTool { idx: idx })
+}
+
+fn draw_assistant(mut v: tui.View<Msg>, s: AppState, idx: u64, pal: Palette, h: u16) {
+    let parts = md_parts(s.blocks[idx].text.clone())
+    v.col_keyed("a", width: .Fill, height: .fixed(h), gap: 0u8) { mut v =>
+        for p in 0..parts.len() {
+            let is_code = parts[p].code
+            let seg = if is_code {
+                strip_md(parts[p].text.clone(), true)
+            } else {
+                strip_md(parts[p].text.clone(), false)
+            }
+            v.indexed(p) { mut v =>
+                if is_code {
+                    v.col_keyed("code", width: .Fill, background: pal.panel, border: .LeftThin,
+                        border_color: pal.border, padding: tui.Insets { left: 1u8, right: 1u8 }) { mut v =>
+                        v.text_untrusted(seg, foreground: pal.text, wrap: true, width: .Fill)
+                    }
+                } else {
+                    v.text_untrusted(seg, foreground: pal.text, wrap: true, width: .Fill)
+                }
+            }
+        }
+        if parts.len() == 0u64 {
+            v.text_untrusted(s.blocks[idx].text, foreground: pal.text, wrap: true, width: .Fill)
+        }
+        v.spacer(.Fill, .fixed(1u16))
+    }
 }
 
 fn draw_block(mut v: tui.View<Msg>, s: AppState, idx: u64, pal: Palette) {
@@ -125,26 +182,30 @@ fn draw_block(mut v: tui.View<Msg>, s: AppState, idx: u64, pal: Palette) {
     v.indexed(idx) { mut v =>
         match kind {
             .User => {
-                v.col_keyed("u", width: .Fill, height: .fixed(h),
-                    border: .LeftThick, border_color: pal.accent,
-                    padding: tui.Insets { left: 1u8 }) { mut v =>
-                    v.text_untrusted(s.blocks[idx].text, foreground: pal.text, wrap: true, width: .Fill)
+                v.col_keyed("u", width: .Fill, height: .fixed(h)) { mut v =>
+                    v.row_keyed("ub", width: .Fill, background: pal.sel, gap: 1u8,
+                        padding: tui.Insets.x(1u8)) { mut v =>
+                        v.text("›", foreground: pal.accent, bold: true)
+                        v.text_untrusted(s.blocks[idx].text, foreground: pal.text, wrap: true, width: .Fill)
+                    }
+                    v.spacer(.Fill, .fixed(1u16))
                 }
             }
-            .Assistant => {
-                v.col_keyed("a", width: .Fill, height: .fixed(h)) { mut v =>
-                    v.text_untrusted(s.blocks[idx].text, foreground: pal.text, wrap: true, width: .Fill)
-                }
-            }
+            .Assistant => draw_assistant(mut v, s, idx, pal, h),
             .Reasoning => {
                 if s.blocks[idx].expanded {
-                    v.col_keyed("r", width: .Fill, height: .fixed(h)) { mut v =>
-                        v.text("▾ pensamiento", foreground: pal.faint, italic: true)
-                        v.text_untrusted(s.blocks[idx].text, foreground: pal.faint, italic: true, wrap: true, width: .Fill)
+                    v.col_keyed("r", width: .Fill, height: .fixed(h), gap: 0u8) { mut v =>
+                        v.text("▾ razonamiento", foreground: pal.faint, italic: true)
+                        v.col_keyed("rt", width: .Fill, border: .LeftThin, border_color: pal.border,
+                            padding: tui.Insets { left: 1u8 }) { mut v =>
+                            v.text_untrusted(s.blocks[idx].text, foreground: pal.faint, italic: true, wrap: true, width: .Fill)
+                        }
+                        v.spacer(.Fill, .fixed(1u16))
                     }
                 } else {
                     v.col_keyed("r", width: .Fill, height: .fixed(h)) { mut v =>
-                        v.text_with_suffix("▸ pensamiento", " · ${s.blocks[idx].text.len()} chars", foreground: pal.faint, dim: true)
+                        v.text_with_suffix("▸ razonamiento", " · ${s.blocks[idx].text.len()}c", foreground: pal.faint, dim: true)
+                        v.spacer(.Fill, .fixed(1u16))
                     }
                 }
             }
@@ -152,23 +213,27 @@ fn draw_block(mut v: tui.View<Msg>, s: AppState, idx: u64, pal: Palette) {
                 if s.blocks[idx].expanded {
                     v.col_keyed("t", width: .Fill, height: .fixed(h)) { mut v =>
                         tool_header(mut v, s, idx, pal)
-                        v.col_keyed("out", width: .Fill, background: pal.sunken,
-                            padding: tui.Insets { left: 1u8, right: 1u8 }) { mut v =>
-                            if s.blocks[idx].meta.len() > 0u64 {
-                                v.text_untrusted(s.blocks[idx].meta, foreground: pal.quiet, wrap: true, width: .Fill)
-                            }
-                            v.text_untrusted(s.blocks[idx].text, foreground: pal.text, wrap: true, width: .Fill)
+                        v.col_keyed("out", width: .Fill, background: pal.sunken, gap: 0u8,
+                            padding: tui.Insets.x(1u8)) { mut v =>
+                            v.text_untrusted(s.blocks[idx].meta, foreground: pal.quiet, wrap: true, width: .Fill)
+                            v.text_untrusted(s.blocks[idx].text, foreground: pal.quiet, wrap: true, width: .Fill)
                         }
+                        v.spacer(.Fill, .fixed(1u16))
                     }
                 } else {
                     v.col_keyed("t", width: .Fill, height: .fixed(h)) { mut v =>
                         tool_header(mut v, s, idx, pal)
+                        v.spacer(.Fill, .fixed(1u16))
                     }
                 }
             }
             .Error => {
                 v.col_keyed("e", width: .Fill, height: .fixed(h)) { mut v =>
-                    v.text_untrusted("✖ ${s.blocks[idx].text}", foreground: pal.err, wrap: true, width: .Fill)
+                    v.col_keyed("eb", width: .Fill, border: .LeftThin, border_color: pal.err,
+                        padding: tui.Insets { left: 1u8 }) { mut v =>
+                        v.text_untrusted("✗ ${s.blocks[idx].text}", foreground: pal.err, wrap: true, width: .Fill)
+                    }
+                    v.spacer(.Fill, .fixed(1u16))
                 }
             }
         }
@@ -176,15 +241,17 @@ fn draw_block(mut v: tui.View<Msg>, s: AppState, idx: u64, pal: Palette) {
 }
 
 fn draw_composer(mut v: tui.View<Msg>, s: AppState, pal: Palette, h: u64) {
-    v.divider(foreground: pal.border)
     let txt = s.composer.text()
-    v.row_keyed("composer", width: .Fill, height: .fixed(h.to_u16()), background: pal.bar,
-        padding: tui.Insets { left: 2u8, right: 2u8 }, gap: 1u8) { v =>
-        v.text("›", foreground: pal.accent, bold: true)
-        if txt.len() == 0u64 {
-            v.text_with_suffix("escribe un mensaje…", "▏", foreground: pal.faint)
-        } else {
-            v.text_with_suffix(txt, "▏", foreground: pal.text, wrap: true, width: .Fill)
+    v.col_keyed("composerbox", width: .Fill, height: .fixed((h + 1u64).to_u16()), background: pal.bar,
+        border: .TopThin, border_color: pal.border, padding: pad_inset(s), gap: 0u8) { v =>
+        v.row_keyed("composer", width: .Fill, height: .fixed(h.to_u16()), gap: 1u8) { v =>
+            v.text("›", foreground: pal.accent, bold: true)
+            if txt.len() == 0u64 {
+                v.text("▏", foreground: pal.accent, bold: true)
+                v.text("Pregunta algo…", foreground: pal.faint)
+            } else {
+                v.text_with_suffix(txt, "▏", foreground: pal.text, wrap: true, width: .Fill)
+            }
         }
     }
 }
@@ -198,17 +265,25 @@ fn draw_hint(mut v: tui.View<Msg>, key: str, label: str, pal: Palette) {
 
 fn draw_hints(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
     v.row_keyed("hints", width: .Fill, height: .fixed(1u16),
-        padding: tui.Insets { left: 2u8, right: 2u8 }, justify: .SpaceBetween) { v =>
-        v.row(gap: 2u8) { v =>
-            draw_hint(mut v, "Enter", "enviar", pal)
-            draw_hint(mut v, "Alt+Enter", "línea", pal)
-            draw_hint(mut v, "Ctrl+P", "comandos", pal)
-            draw_hint(mut v, "PgUp/PgDn", "scroll", pal)
-            draw_hint(mut v, "Esc", "abortar", pal)
-        }
+        padding: pad_inset(s), justify: .SpaceBetween) { v =>
         if s.toast.len() > 0u64 {
-            let c = if s.toast_kind == 3u8 { pal.err } else if s.toast_kind == 1u8 { pal.ok } else { pal.quiet }
+            let c = if s.toast_kind == 3u8 { pal.err } else if s.toast_kind == 1u8 { pal.ok } else if s.toast_kind == 2u8 { pal.warn } else { pal.quiet }
             v.text(s.toast, foreground: c)
+        } else if s.composer.is_empty() {
+            v.row(gap: 2u8) { v =>
+                draw_hint(mut v, "Enter", "enviar", pal)
+                draw_hint(mut v, "Alt+Enter", "línea", pal)
+                draw_hint(mut v, "Ctrl+P", "comandos", pal)
+                draw_hint(mut v, "PgUp/PgDn", "scroll", pal)
+                draw_hint(mut v, "Esc", "abortar", pal)
+            }
+        } else {
+            v.text("Enter enviar · Alt+Enter línea", foreground: pal.faint)
+        }
+        if s.steer_count > 0u32 {
+            v.text("steer x${s.steer_count}", foreground: pal.warn)
+        } else {
+            v.text("", foreground: pal.faint)
         }
     }
 }
@@ -219,13 +294,13 @@ fn draw_overlays(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
         let aargs = clip(a.args_json.clone(), 400u64)
         v.overlay("approval", width: .fixed(64u16), height: .Hug, background: pal.panel,
             border: .Rounded, border_color: pal.accent, padding: .all(1u8), gap: 1u8,
-            align: .Center, justify: .Center) { v =>
+            align: .Start, justify: .Center) { v =>
             v.text("Aprobar ${aname}", foreground: pal.text, bold: true)
             v.text("herramienta no segura (unsafe_once) · argumentos:", foreground: pal.quiet)
             v.text_untrusted(aargs, foreground: pal.quiet, wrap: true, width: .Fill)
             v.row(gap: 2u8) { v =>
-                v.button("ok", " a Aprobar ", Msg.ApproveYes, foreground: pal.bg, background: pal.ok, bold: true)
-                v.button("no", " d Denegar ", Msg.ApproveNo, foreground: pal.bg, background: pal.err, bold: true)
+                v.button("ok", "[a] Aprobar ", Msg.ApproveYes, foreground: pal.ok, background: pal.sel, bold: true)
+                v.button("no", "[d] Denegar ", Msg.ApproveNo, foreground: pal.err, background: pal.sunken)
             }
         }
     }
@@ -233,9 +308,9 @@ fn draw_overlays(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
         let q = s.palette_query.text()
         let hits = palette_hits(q)
         let sel = s.palette_sel
-        v.overlay("palette", width: .fixed(54u16), height: .Hug, background: pal.panel,
-            border: .Rounded, border_color: pal.border, padding: .all(1u8), gap: 0u8,
-            align: .Center, justify: .Center) { v =>
+        v.overlay("palette", width: .fixed(56u16), height: .Hug, background: pal.panel,
+            border: .Rounded, border_color: pal.border, padding: .all(1u8), gap: 1u8,
+            align: .Start, justify: .Center) { v =>
             v.row(gap: 1u8) { v =>
                 v.text("›", foreground: pal.accent, bold: true)
                 if q.len() == 0u64 {
@@ -244,43 +319,80 @@ fn draw_overlays(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
                     v.text(q, foreground: pal.text)
                 }
             }
-            for j in 0..hits.len() {
-                if hits.get_cloned(j) is .Some(id) {
-                    v.indexed(j) { mut v =>
-                        if j == sel {
-                            v.row_keyed("pi", width: .Fill, gap: 1u8, background: pal.sunken, padding: tui.Insets { left: 1u8, right: 1u8 }) { v =>
-                                v.text(palette_title(id), foreground: pal.accent, bold: true)
-                                v.text(palette_hint(id), foreground: pal.quiet)
+            v.col_keyed("plist", width: .Fill, gap: 0u8) { mut v =>
+                for j in 0..hits.len() {
+                    if hits.get_cloned(j) is .Some(id) {
+                        v.indexed(j) { mut v =>
+                            if j == sel {
+                                v.row_keyed("pi", width: .Fill, gap: 1u8, background: pal.sel, padding: tui.Insets.xy(1u8, 0u8)) { v =>
+                                    v.text(palette_title(id), foreground: pal.accent, bold: true)
+                                    v.text(palette_hint(id), foreground: pal.quiet)
+                                }
+                            } else {
+                                v.row_keyed("pi", width: .Fill, gap: 1u8, padding: tui.Insets.xy(1u8, 0u8)) { v =>
+                                    v.text(palette_title(id), foreground: pal.text)
+                                    v.text(palette_hint(id), foreground: pal.faint)
+                                }
                             }
-                        } else {
-                            v.row_keyed("pi", width: .Fill, gap: 1u8, padding: tui.Insets { left: 1u8, right: 1u8 }) { v =>
-                                v.text(palette_title(id), foreground: pal.text)
-                                v.text(palette_hint(id), foreground: pal.faint)
-                            }
+                            v.on_click(Msg.RunCmd { id: id.to_u32() })
                         }
-                        v.on_click(Msg.RunCmd { id: id.to_u32() })
                     }
                 }
-            }
-            if hits.len() == 0u64 {
-                v.text("sin resultados", foreground: pal.faint)
+                if hits.len() == 0u64 {
+                    v.text("sin resultados", foreground: pal.faint)
+                }
             }
             v.text("↑↓ elegir · Enter ejecutar · Esc cerrar", foreground: pal.faint)
         }
     }
     if s.overlay is .Help {
         v.overlay("help", width: .fixed(60u16), height: .Hug, background: pal.panel,
-            border: .Rounded, border_color: pal.border, padding: .all(1u8), gap: 0u8,
-            align: .Center, justify: .Center) { v =>
+            border: .Rounded, border_color: pal.border, padding: .all(1u8), gap: 1u8,
+            align: .Start, justify: .Center) { v =>
             v.text("hemo · atajos", foreground: pal.accent, bold: true)
             v.text("Enter        enviar (o encolar steer si está ocupado)", foreground: pal.quiet)
             v.text("Alt+Enter    nueva línea", foreground: pal.quiet)
-            v.text("Ctrl+P       paleta de comandos", foreground: pal.quiet)
+            v.text("Ctrl+P       paleta de comandos (/login, modos, nueva sesión)", foreground: pal.quiet)
             v.text("Ctrl+O       expandir/colapsar el último bloque", foreground: pal.quiet)
             v.text("PgUp / PgDn  mover la conversación", foreground: pal.quiet)
             v.text("Esc          abortar turno / limpiar entrada", foreground: pal.quiet)
             v.text("Ctrl+C       salir cuando está en reposo", foreground: pal.quiet)
             v.text("modos: ask (por defecto) · read-only · autonomous", foreground: pal.faint)
+        }
+    }
+    if s.overlay is .Login {
+        let dots = ""
+        let n = s.login_input.text().len()
+        for _ in 0..n {
+            dots.push("•")
+        }
+        let spin = tui.kit.spinner_glyph((v.now() / 110_000_000u64) % 8u64)
+        v.overlay("login", width: .fixed(64u16), height: .Hug, background: pal.panel,
+            border: .Rounded, border_color: pal.border, padding: .all(1u8), gap: 1u8,
+            align: .Start, justify: .Center) { v =>
+            v.text("Conectar OpenCode Go", foreground: pal.text, bold: true)
+            v.text("Pega tu API key (sk-…). Se guarda en ~/.config/hemo/auth.json (0600).", foreground: pal.quiet, wrap: true, width: .Fill)
+            v.col_keyed("loginbox", width: .Fill, background: pal.sunken, padding: tui.Insets.xy(1u8, 0u8)) { mut v =>
+                v.row(gap: 1u8) { v =>
+                    v.text("›", foreground: pal.accent, bold: true)
+                    if s.auth_validating {
+                        v.text(spin, foreground: pal.accent)
+                        v.text("validando key…", foreground: pal.quiet)
+                    } else if dots.len() == 0u64 {
+                        v.text("▏", foreground: pal.accent, bold: true)
+                        v.text("sk-…", foreground: pal.faint)
+                    } else {
+                        v.text_with_suffix(dots, "▏", foreground: pal.text)
+                    }
+                }
+            }
+            if s.login_error.len() > 0u64 && !s.auth_validating {
+                v.text(s.login_error, foreground: pal.err, wrap: true, width: .Fill)
+            }
+            v.row(gap: 2u8) { v =>
+                v.text("Enter conectar", foreground: pal.quiet, bold: true)
+                v.text("Esc cancelar", foreground: pal.quiet, bold: true)
+            }
         }
     }
 }
@@ -296,14 +408,14 @@ pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
         sync_all(mut s)
     }
     let c_lines = s.composer.line_count()
-    let composer_h: u64 = if c_lines < 1u64 { 1u64 } else if c_lines > 4u64 { 4u64 } else { c_lines }
-    let fixed: u64 = 1u64 + 1u64 + composer_h + 1u64
+    let composer_h: u64 = if c_lines < 1u64 { 1u64 } else if c_lines > 5u64 { 5u64 } else { c_lines }
+    let fixed: u64 = 1u64 + (composer_h + 1u64) + 1u64
     let t_rows: u64 = if rows > fixed { rows - fixed } else { 1u64 }
     let h_i64 = t_rows.to_i64()
     if s.transcript_h != h_i64 {
         s.transcript_h = h_i64
     }
-    v.col_keyed("root", width: .Fill, height: .Fill, background: pal.bg) { v =>
+    v.col_keyed("root", width: .Fill, height: .Fill, background: pal.bg, gap: 0u8) { v =>
         draw_bar(mut v, s, pal)
         draw_transcript(mut v, s, pal, h_i64)
         draw_composer(mut v, s, pal, composer_h)

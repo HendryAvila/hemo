@@ -9,6 +9,8 @@ pub enum WorkerCmd {
     Steer { text: str },
     Approval { call_id: str, allow: bool },
     SetMode { mode: u8 },
+    SetAuth { api_key: str },
+    Logout,
     NewSession,
     Abort,
     Shutdown,
@@ -24,6 +26,9 @@ pub enum Msg {
     WorkerError { message: str },
     Aborted,
     SessionReset { short_id: str, model: str },
+    AuthSaved { last4: str },
+    AuthError { message: str },
+    AuthLoggedOut,
     ApproveYes,
     ApproveNo,
     ToggleTool { idx: u64 },
@@ -35,6 +40,7 @@ pub enum OverlayKind {
     Closed,
     Palette,
     Help,
+    Login,
 }
 
 @derive(Copy, Eq, std.Show)
@@ -92,6 +98,13 @@ pub struct AppState {
     pub steer_count: u32,
     pub outbox: Vec<WorkerCmd>,
     pub light: bool,
+    pub auth_present: bool,
+    pub auth_validating: bool,
+    pub auth_message: str,
+    pub auth_last4: str,
+    pub login_input: tui.TextInputState,
+    pub login_error: str,
+    pub first_session: bool,
 }
 
 pub fn AppState.new(move model: str, move short_id: str, mode: u8, light: bool) -> AppState {
@@ -121,9 +134,27 @@ pub fn AppState.new(move model: str, move short_id: str, mode: u8, light: bool) 
         steer_count: 0u32,
         outbox: [],
         light: light,
+        auth_present: true,
+        auth_validating: false,
+        auth_message: "",
+        auth_last4: "",
+        login_input: tui.TextInputState.single_line(),
+        login_error: "",
+        first_session: true,
     }
     st.list.set_follow_tail(true, 16i64)
     st
+}
+
+/// Host-provided auth state: whether a credential is available and its masked tail.
+pub fn AppState.set_auth(mut s: AppState, present: bool, last4: str) {
+    s.auth_present = present
+    s.auth_last4 = last4.clone()
+    if present {
+        s.auth_message = ""
+    } else {
+        s.auth_message = "Sin credenciales · ejecuta /login para conectar tu cuenta".clone()
+    }
 }
 
 pub fn mode_from_u8(m: u8) -> hemo.core.PermissionMode {
@@ -182,28 +213,182 @@ fn wrapped_lines(text: str, max_cols: u64) -> u64 {
     if n == 0u64 { 1u64 } else { n }
 }
 
+/// Horizontal padding for the centered reading column (max 92 cells).
+pub fn content_pad(w: u16) -> u64 {
+    let ww = w.to_u64()
+    if ww > 96u64 {
+        (ww - 92u64) / 2u64
+    } else {
+        2u64
+    }
+}
+
+/// Reading-column width in cells (<= 92).
 pub fn inner_width(s: AppState) -> u64 {
-    if s.viewport_w > 4u16 {
-        s.viewport_w.to_u64() - 4u64
+    let ww = s.viewport_w.to_u64()
+    let pad = content_pad(s.viewport_w)
+    if ww > 2u64 * pad + 1u64 {
+        let cw = ww - 2u64 * pad
+        if cw > 92u64 { 92u64 } else { cw }
     } else {
         1u64
     }
 }
 
+pub struct MdPart {
+    pub code: bool,
+    pub text: str,
+}
+
+/// Split assistant markdown into plain paragraphs and fenced code blocks.
+pub fn md_parts(text: str) -> Vec<MdPart> {
+    let out: Vec<MdPart> = []
+    let lines = std.text.lines(text)
+    let buf = ""
+    let code_buf = ""
+    let in_code = false
+    for li in 0..lines.len() {
+        let line = lines.get_cloned(li) ?? ""
+        let trimmed = line.trim()
+        if trimmed.starts_with("```") {
+            if in_code {
+                if code_buf.trim().len() > 0u64 {
+                    out.push(MdPart { code: true, text: code_buf.clone() })
+                }
+                code_buf = ""
+                in_code = false
+            } else {
+                if buf.trim().len() > 0u64 {
+                    out.push(MdPart { code: false, text: buf.clone() })
+                }
+                buf = ""
+                in_code = true
+            }
+        } else if in_code {
+            code_buf.push(line)
+            code_buf.push("\n")
+        } else {
+            buf.push(line)
+            buf.push("\n")
+        }
+    }
+    if in_code {
+        if code_buf.trim().len() > 0u64 {
+            out.push(MdPart { code: true, text: code_buf.clone() })
+        }
+    } else if buf.trim().len() > 0u64 {
+        out.push(MdPart { code: false, text: buf.clone() })
+    }
+    out
+}
+
+/// Remove light markdown markers (`**`, backticks) for plain rendering.
+pub fn strip_md(text: str, code: bool) -> str {
+    if code {
+        return text.trim_end().clone()
+    }
+    let s = text.trim().clone()
+    let out = ""
+    let n = s.len()
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let c = s.byte(i)
+        if c == 96u8 {
+            if i > seg_start {
+                out.push(s[seg_start..i].clone())
+            }
+            i += 1u64
+            seg_start = i
+        } else if c == 42u8 && i + 1u64 < n && s.byte(i + 1u64) == 42u8 {
+            if i > seg_start {
+                out.push(s[seg_start..i].clone())
+            }
+            i += 2u64
+            seg_start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if seg_start < n {
+        out.push(s[seg_start..n].clone())
+    }
+    out
+}
+
+/// Human summary of a tool call for the one-line tool row (e.g. `read  workspace.blood`).
+pub fn summarize_tool(name: str, args_json: str) -> str {
+    let parsed: Option<std.json.Value> = try {
+        Option.Some(std.json.Value.parse(args_json)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let obj = match parsed {
+        .Some(v) => v,
+        .None => return clip(args_json, 60u64),
+    }
+    let keyname = if name == "bash" { "command" } else { "path" }
+    let got: Option<str> = try {
+        let fv = obj.get(keyname)?
+        Option.Some(fv.as_str() ?? "")
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    match got {
+        .Some(s) => {
+            if s.len() == 0u64 {
+                clip(args_json, 60u64)
+            } else if name == "bash" {
+                clip(s.split("\n").get(0) ?? s, 64u64)
+            } else {
+                clip(s, 64u64)
+            }
+        }
+        .None => clip(args_json, 60u64),
+    }
+}
+
+pub fn fmt_tokens(n: u64) -> str {
+    if n < 1000u64 {
+        "${n}"
+    } else if n < 1_000_000u64 {
+        let k = n / 100u64
+        "${k / 10u64}.${k % 10u64}k"
+    } else {
+        let m = n / 100_000u64
+        "${m / 10u64}.${m % 10u64}M"
+    }
+}
+
 pub fn measure_block(b: Block, inner_w: u64) -> i64 {
     let w = if inner_w == 0u64 { 1u64 } else { inner_w }
+    let w2 = if w > 3u64 { w - 2u64 } else { 1u64 }
     let lines: u64 = match b.kind {
-        .User => 1u64 + wrapped_lines(b.text, if w > 2u64 { w - 2u64 } else { 1u64 }),
-        .Assistant => wrapped_lines(b.text, w) + 1u64,
-        .Reasoning => if b.expanded { 1u64 + wrapped_lines(b.text, w) + 1u64 } else { 2u64 },
-        .Tool => if b.expanded {
-            let w2 = if w > 2u64 { w - 2u64 } else { 1u64 }
-            let m = if b.meta.len() > 0u64 { wrapped_lines(b.meta, w2) } else { 0u64 }
-            1u64 + m + wrapped_lines(b.text, w2) + 1u64
+        .User => wrapped_lines(b.text, if w > 5u64 { w - 4u64 } else { 1u64 }) + 1u64,
+        .Assistant => {
+            let parts = md_parts(b.text)
+            let n: u64 = 0u64
+            for i in 0..parts.len() {
+                if parts[i].code {
+                    n += wrapped_lines(strip_md(parts[i].text, true), w2)
+                } else {
+                    n += wrapped_lines(strip_md(parts[i].text, false), w)
+                }
+            }
+            let base = if n == 0u64 { 1u64 } else { n }
+            base + 1u64
+        }
+        .Reasoning => if b.expanded {
+            1u64 + wrapped_lines(b.text, w2) + 2u64
         } else {
             2u64
         },
-        .Error => wrapped_lines(b.text, w) + 1u64,
+        .Tool => if b.expanded {
+            1u64 + wrapped_lines(b.meta, w2) + wrapped_lines(b.text, w2) + 1u64
+        } else {
+            2u64
+        },
+        .Error => wrapped_lines(b.text, w2) + 1u64,
     }
     lines.to_i64()
 }
@@ -337,6 +522,8 @@ pub fn palette_title(id: u64) -> str {
         4u64 => "/autonomous".clone(),
         5u64 => "/help".clone(),
         6u64 => "/quit".clone(),
+        7u64 => "/login".clone(),
+        8u64 => "/logout".clone(),
         _ => "".clone(),
     }
 }
@@ -349,13 +536,15 @@ pub fn palette_hint(id: u64) -> str {
         4u64 => "aprobar todo automáticamente".clone(),
         5u64 => "atajos y ayuda".clone(),
         6u64 => "salir de hemo".clone(),
+        7u64 => "conectar tu cuenta de OpenCode Go".clone(),
+        8u64 => "cerrar sesión de la cuenta".clone(),
         _ => "".clone(),
     }
 }
 
 pub fn palette_hits(q: str) -> Vec<u64> {
     let out: Vec<u64> = []
-    for id in 1u64..=6u64 {
+    for id in 1u64..=8u64 {
         if q.len() == 0u64 || palette_title(id).contains(q) {
             out.push(id)
         }
@@ -386,6 +575,18 @@ fn run_palette_cmd(mut s: AppState, id: u64) -> tui.Action {
             .Redraw
         }
         6u64 => .Quit,
+        7u64 => {
+            s.overlay = .Login
+            s.login_input.clear()
+            s.login_error = ""
+            .Redraw
+        }
+        8u64 => {
+            s.outbox.push(WorkerCmd.Logout)
+            s.toast = "cerrando sesión…".clone()
+            s.toast_kind = 0u8
+            .Redraw
+        }
         _ => .Redraw,
     }
 }
@@ -452,6 +653,7 @@ pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
             .Redraw
         }
         .WorkerError { message } => {
+            let auth_hint = message.contains("401") || message.contains("403")
             s.busy = false
             finalize_streaming(mut s)
             push_block(mut s, Block {
@@ -467,6 +669,10 @@ pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
                 measured_h: 2i64,
                 measured_w: s.viewport_w,
             })
+            if auth_hint {
+                s.auth_present = false
+                s.auth_message = "Sin credenciales válidas · ejecuta /login para conectar tu cuenta".clone()
+            }
             s.toast = "error en el turno".clone()
             s.toast_kind = 3u8
             .Redraw
@@ -492,8 +698,41 @@ pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
             s.total_tokens = 0u64
             s.denied = 0u32
             s.steer_count = 0u32
-            s.toast = "nueva sesión".clone()
+            if !s.first_session {
+                s.toast = "nueva sesión".clone()
+                s.toast_kind = 1u8
+            }
+            s.first_session = false
+            .Redraw
+        }
+        .AuthSaved { last4 } => {
+            s.auth_present = true
+            s.auth_validating = false
+            s.auth_last4 = last4.clone()
+            s.auth_message = ""
+            s.login_error = ""
+            s.login_input.clear()
+            if s.overlay is .Login {
+                s.overlay = .Closed
+            }
+            s.toast = "cuenta conectada · ${last4}".clone()
             s.toast_kind = 1u8
+            .Redraw
+        }
+        .AuthError { message } => {
+            s.auth_validating = false
+            s.login_error = message
+            s.toast = "no se pudo conectar la cuenta".clone()
+            s.toast_kind = 3u8
+            .Redraw
+        }
+        .AuthLoggedOut => {
+            s.auth_present = false
+            s.auth_validating = false
+            s.auth_last4 = ""
+            s.auth_message = "Sin credenciales · ejecuta /login para conectar tu cuenta".clone()
+            s.toast = "sesión cerrada".clone()
+            s.toast_kind = 2u8
             .Redraw
         }
         .ApproveYes => {
@@ -528,6 +767,12 @@ fn submit(mut s: AppState) {
         return
     }
     let body = text.clone()
+    if !s.auth_present && !s.busy {
+        s.overlay = .Login
+        s.login_input.clear()
+        s.login_error = ""
+        return
+    }
     s.composer.clear()
     s.toast = ""
     if s.busy {
@@ -598,6 +843,58 @@ fn palette_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
     .None
 }
 
+fn submit_login(mut s: AppState) {
+    if s.auth_validating {
+        return
+    }
+    let key = s.login_input.text().trim()
+    if key.len() == 0u64 {
+        s.login_error = "pega una API key".clone()
+        return
+    }
+    s.outbox.push(WorkerCmd.SetAuth { api_key: key.clone() })
+    s.login_input.clear()
+    s.login_error = ""
+    s.auth_validating = true
+}
+
+fn login_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev) {
+        if s.auth_validating {
+            return .None
+        }
+        s.overlay = .Closed
+        s.login_input.clear()
+        s.login_error = ""
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        submit_login(mut s)
+        return .Redraw
+    }
+    if s.auth_validating {
+        return .None
+    }
+    if ev is terminal.Event.Key { code, mods, kind } {
+        let act = s.login_input.handle_key(tui.KeyEvent { code: code, mods: mods, kind: kind })
+        match act {
+            .Changed => return .Redraw,
+            .Submit => {
+                submit_login(mut s)
+                return .Redraw
+            }
+            .Cancel => {
+                s.overlay = .Closed
+                s.login_input.clear()
+                s.login_error = ""
+                return .Redraw
+            }
+            _ => return .None,
+        }
+    }
+    .None
+}
+
 pub fn on_event(mut s: AppState, ev: terminal.Event, raw: [u8]) -> tui.Action {
     let _ = raw
     // 1. Approval modal
@@ -616,6 +913,9 @@ pub fn on_event(mut s: AppState, ev: terminal.Event, raw: [u8]) -> tui.Action {
         return .None
     }
     // 2. Overlays
+    if s.overlay is .Login {
+        return login_key(mut s, ev)
+    }
     if s.overlay is .Palette {
         return palette_key(mut s, ev)
     }
@@ -749,7 +1049,7 @@ test "streaming deltas build reasoning and assistant blocks and follow the tail"
     let app2 = tui.TestApp.new<Msg>(80u16, 24u16)
     app2.draw { mut v => draw(mut s, mut v) }
     assert app2.contains("hola")
-    assert app2.contains("pensamiento")
+    assert app2.contains("razonamiento")
     assert app2.contains("Hola mundo")
 }
 
@@ -846,4 +1146,68 @@ test "ctrl+c quits only when idle" {
     assert on_event(mut s, cc, b"") is .Quit
     s.busy = true
     assert on_event(mut s, cc, b"") is .Redraw
+}
+
+test "tool summaries, inline markdown and token formatting are human friendly" {
+    assert summarize_tool("read", "{\"path\":\"work.blood\"}") == "work.blood"
+    assert summarize_tool("bash", "{\"command\":\"ls -la\\nsegunda\"}") == "ls -la"
+    assert summarize_tool("read", "no json") == "no json"
+    assert fmt_tokens(999u64) == "999"
+    assert fmt_tokens(2466u64) == "2.4k"
+    assert fmt_tokens(1_250_000u64) == "1.2M"
+    assert strip_md("usa `read` y **ya**", false) == "usa read y ya"
+    let parts = md_parts("hola\n```\nx = 1\n```\nfin")
+    assert parts.len() == 3
+    assert parts[1].code
+    assert !parts[0].code
+}
+
+test "missing credentials invite login, login masks the key and emits SetAuth" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    s.set_auth(false, "")
+    let _ = s.composer.insert("hola")
+    assert on_event(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"") is .Redraw
+    assert s.overlay is .Login
+    assert s.outbox.len() == 0
+    s.overlay = .Closed
+    s.composer.clear()
+    assert on_event(mut s, terminal.Event.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"") is .Redraw
+    let _ = s.palette_query.insert("login")
+    assert palette_hits(s.palette_query.text()).len() == 1
+    assert on_event(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"") is .Redraw
+    assert s.overlay is .Login
+    for ch in ["s", "k", "-", "9", "9"] {
+        let e = terminal.Event.Key { code: ch.byte(0).to_u32(), mods: 0u8, kind: terminal.KEY_PRESS }
+        let _ = on_event(mut s, e, b"")
+    }
+    let app = tui.TestApp.new<Msg>(90u16, 30u16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Conectar OpenCode Go")
+    assert app.contains("•••••")
+    assert !app.contains("sk-99")
+    assert on_event(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"") is .Redraw
+    assert s.auth_validating
+    assert s.outbox.len() == 1
+    match s.outbox.get_cloned(0) ?? WorkerCmd.Shutdown {
+        .SetAuth { api_key } => assert api_key == "sk-99",
+        _ => fail std.NotFound {},
+    }
+    update(mut s, Msg.AuthError { message: "API key rechazada (HTTP 401)".clone() })
+    assert !s.auth_validating
+    assert s.login_error.contains("401")
+    update(mut s, Msg.AuthSaved { last4: "…99".clone() })
+    assert s.auth_present
+    assert s.overlay is .Closed
+}
+
+test "guest welcome shows the login hint and empty-key login is rejected" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    s.set_auth(false, "")
+    let app = tui.TestApp.new<Msg>(100u16, 30u16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Sin credenciales")
+    s.overlay = .Login
+    assert on_event(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"") is .Redraw
+    assert s.login_error.len() > 0u64
+    assert s.outbox.len() == 0
 }

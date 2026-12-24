@@ -5,6 +5,7 @@ const TUI_EMPTY_MODEL: str = "deepseek-v4.1-flash"
 pub struct TuiOpts {
     pub model: str,
     pub base_url: str,
+    pub base_url_set: bool,
     pub mode: u8,
     pub max_turns: u32,
     pub ok: bool,
@@ -14,6 +15,7 @@ pub fn parse_tui_opts(args: Vec<str>) -> TuiOpts {
     let o = TuiOpts {
         model: DEFAULT_MODEL.clone(),
         base_url: DEFAULT_BASE_URL.clone(),
+        base_url_set: false,
         mode: 0u8,
         max_turns: DEFAULT_MAX_TURNS,
         ok: true,
@@ -41,6 +43,7 @@ pub fn parse_tui_opts(args: Vec<str>) -> TuiOpts {
             match next_val(args, idx) {
                 .Some(v) => {
                     o.base_url = v
+                    o.base_url_set = true
                     idx += 2u64
                 }
                 .None => {
@@ -236,6 +239,8 @@ fn tui_stream_turn(
                         .Approval { .. } => (),
                         .NewSession => (),
                         .Submit { .. } => (),
+                        .SetAuth { .. } => (),
+                        .Logout => (),
                     }
                     .Err(_) => draining = false,
                 }
@@ -315,7 +320,7 @@ fn tui_run_turn(
             }
             .RunTool { call, replay: _ } => {
                 tui_emit(ui_ch, waker, hemo.tui.Msg.ToolStart {
-                    call_id: call.id.clone(), name: call.name.clone(), summary: clip(call.args_json.clone(), 70u64),
+                    call_id: call.id.clone(), name: call.name.clone(), summary: hemo.tui.summarize_tool(call.name.clone(), call.args_json.clone()),
                 })
                 let t0 = std.perf.now_ns()
                 let res = hemo.stdtools.run(call.name.clone(), call.args_json.clone(), cwd.clone(), env.clone())
@@ -358,7 +363,9 @@ fn tui_worker(
     allow_local: bool,
     cwd: str,
     env: Vec<str>,
-) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
+    auth_dir: str,
+    auth_path: str,
+) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.os.Libc, terminal.TermWakeSys } {
     let registry = tui_registry()
     let fresh: Option<hemo.core.LoopState> = try {
         Option.Some(tui_new_loop(model.clone(), mode, max_turns)?)
@@ -373,26 +380,54 @@ fn tui_worker(
         }
     }
     tui_emit(ui_ch, waker, hemo.tui.Msg.SessionReset { short_id: tui_short_id(st.session.id.clone()), model: model.clone() })
+    let cur_base = base_url.clone()
+    let cur_key = key.clone()
+    let cur_model = model.clone()
+    let cur_allow = allow_local
     let alive = true
     while alive {
         let cmd = std.sync.Channel.recv(cmd_ch) ?? hemo.tui.WorkerCmd.Shutdown
         match cmd {
             .Submit { text } => {
                 st.submit(text)
-                let _ = tui_run_turn(mut st, registry, cmd_ch, ui_ch, waker, base_url, key, model, cwd, env, allow_local)
+                let _ = tui_run_turn(mut st, registry, cmd_ch, ui_ch, waker, cur_base.clone(), cur_key.clone(), cur_model.clone(), cwd.clone(), env.clone(), cur_allow)
             }
             .Steer { text } => st.steer(text),
             .Approval { .. } => (),
             .SetMode { mode: m } => st.set_mode(hemo.tui.mode_from_u8(m)),
+            .SetAuth { api_key } => {
+                let chk = hemo.provider.verify_key(cur_base.clone(), api_key.clone(), st.session.id.clone(), cur_allow)
+                if chk.ok {
+                    let saved: bool = try {
+                        save_auth_at(auth_dir.clone(), auth_path.clone(), api_key.clone(), cur_base.clone())?
+                        true
+                    } catch {
+                        std.os.Errno { .. } => false
+                    }
+                    if saved {
+                        cur_key = api_key.clone()
+                        tui_emit(ui_ch, waker, hemo.tui.Msg.AuthSaved { last4: mask_key(api_key) })
+                    } else {
+                        tui_emit(ui_ch, waker, hemo.tui.Msg.AuthError { message: "no se pudo guardar ~/.config/hemo/auth.json".clone() })
+                    }
+                } else {
+                    tui_emit(ui_ch, waker, hemo.tui.Msg.AuthError { message: chk.message })
+                }
+            }
+            .Logout => {
+                remove_auth_at(auth_path.clone())
+                cur_key = ""
+                tui_emit(ui_ch, waker, hemo.tui.Msg.AuthLoggedOut)
+            }
             .NewSession => {
                 let fresh2: Option<hemo.core.LoopState> = try {
-                    Option.Some(tui_new_loop(model.clone(), st.mode, max_turns)?)
+                    Option.Some(tui_new_loop(cur_model.clone(), st.mode, max_turns)?)
                 } catch {
                     std.os.Errno { .. } => Option.None
                 }
                 if fresh2 is .Some(v2) {
                     st = v2
-                    tui_emit(ui_ch, waker, hemo.tui.Msg.SessionReset { short_id: tui_short_id(st.session.id.clone()), model: model.clone() })
+                    tui_emit(ui_ch, waker, hemo.tui.Msg.SessionReset { short_id: tui_short_id(st.session.id.clone()), model: cur_model.clone() })
                 } else {
                     tui_emit(ui_ch, waker, hemo.tui.Msg.WorkerError { message: "no se pudo crear la sesión".clone() })
                 }
@@ -403,13 +438,19 @@ fn tui_worker(
     }
 }
 
-pub fn run_tui(model: str, base_url: str, mode: hemo.core.PermissionMode, max_turns: u32) -> u8
+pub fn run_tui(model: str, base_url: str, base_url_set: bool, mode: hemo.core.PermissionMode, max_turns: u32) -> u8
     needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let allow_local = base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") || base_url.starts_with("http://[::1]")
-    let key = need_key() ?? ""
+    let explicit = if base_url_set { base_url.clone() } else { "".clone() }
+    let creds = resolve_creds(explicit)
+    let eff_base = creds.base_url.clone()
+    let eff_key = creds.key.clone()
+    let allow_local = eff_base.starts_with("http://127.0.0.1") || eff_base.starts_with("http://localhost") || eff_base.starts_with("http://[::1]")
     let light = (std.sys.Env.var("HEMO_THEME") ?? "") == "light"
     let cwd = std.sys.Env.var("PWD") ?? "."
     let env = tui_child_env()
+    let adir = auth_dir()
+    let apath = auth_path()
+    let has_auth = eff_key.len() > 0u64
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
     let waker = wch.waker()
@@ -417,10 +458,11 @@ pub fn run_tui(model: str, base_url: str, mode: hemo.core.PermissionMode, max_tu
     let cmd_ch = std.sync.Channel.new<hemo.tui.WorkerCmd>(16u64)
     let config = tui.RunConfig { title: "hemo".clone(), tick_ms: 120u64 }
     let state = hemo.tui.AppState.new(model.clone(), "…".clone(), hemo.tui.mode_to_u8(mode), light)
+    state.set_auth(has_auth, mask_key(eff_key.clone()))
     let rt = tui.Runtime.new<hemo.tui.Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let code = scope {
         let task = fork {
-            tui_worker(cmd_ch, ui_ch, waker, base_url.clone(), key.clone(), model.clone(), max_turns, mode, allow_local, cwd.clone(), env.clone())
+            tui_worker(cmd_ch, ui_ch, waker, eff_base.clone(), eff_key.clone(), model.clone(), max_turns, mode, allow_local, cwd.clone(), env.clone(), adir.clone(), apath.clone())
         }
         let rc = tui.run(
             mut rt, mut state, config, wch, ui_ch,

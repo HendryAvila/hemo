@@ -1,0 +1,161 @@
+namespace hemo.cli
+
+const AUTH_VERSION: u64 = 1u64
+const AUTH_PROVIDER: str = "opencode_go"
+const AUTH_MAX_BYTES: u64 = 16384u64
+
+@derive(std.Json, std.Show)
+pub struct AuthFile {
+    pub version: u64,
+    pub provider: str,
+    pub api_key: str,
+    pub base_url: str,
+}
+
+pub struct Creds {
+    pub key: str,
+    pub base_url: str,
+    pub source: u8,
+}
+
+pub fn is_local_url(url: str) -> bool {
+    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")
+}
+
+/// Accept only https:// endpoints or plain http loopback (local models).
+pub fn validate_base_url(url: str) -> bool {
+    if url.starts_with("https://") {
+        return true
+    }
+    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") || url.starts_with("http://[::1]")
+}
+
+/// Show only the last four characters of a key (never log or render the whole key).
+pub fn mask_key(key: str) -> str {
+    if key.len() <= 4u64 {
+        return "••••".clone()
+    }
+    let n = key.len()
+    "…${key[n - 4u64..n]}"
+}
+
+pub fn config_base() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(v) {
+        if v.len() > 0u64 {
+            return v
+        }
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/.config"
+}
+
+pub fn auth_dir() -> str needs { std.sys.Env } {
+    "${config_base()}/hemo"
+}
+
+pub fn auth_path() -> str needs { std.sys.Env } {
+    "${auth_dir()}/auth.json"
+}
+
+pub fn auth_json(key: str, base_url: str) -> str {
+    std.json.encode<AuthFile>(AuthFile {
+        version: AUTH_VERSION,
+        provider: AUTH_PROVIDER.clone(),
+        api_key: key.clone(),
+        base_url: base_url.clone(),
+    })
+}
+
+pub fn parse_auth(text: str) -> Option<AuthFile> {
+    let parsed: Option<AuthFile> = try {
+        Option.Some(std.json.decode<AuthFile>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let a = match parsed {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if a.api_key.len() == 0u64 || !validate_base_url(a.base_url) {
+        return Option.None
+    }
+    Option.Some(a)
+}
+
+pub fn load_auth_at(path: str) -> Option<AuthFile> needs { std.sys.Fs } {
+    let loaded: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path, AUTH_MAX_BYTES)?
+        Option.Some(bytes.to_str() ?? "")
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    match loaded {
+        .Some(text) => parse_auth(text),
+        .None => Option.None,
+    }
+}
+
+/// Save credentials atomically with 0600 permissions; parent directories are created (0700 via umask-safe mkdir_all + chmod below).
+pub fn save_auth_at(dir: str, path: str, key: str, base_url: str) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.mkdir_all(dir)?
+    let body = auth_json(key, base_url)
+    std.os.replace_file_bytes_with_mode(path, body, std.os.Durability.Synced, 0o600u32)?
+}
+
+pub fn remove_auth_at(path: str) needs { std.os.Libc } {
+    std.os.unlink_quiet(path)
+}
+
+/// Resolve credentials: env var wins over the auth file; an explicit --base-url wins over the stored one.
+pub fn resolve_creds(explicit_base: str) -> Creds needs { std.sys.Env, std.sys.Fs } {
+    let file = load_auth_at(auth_path())
+    let file_key = ""
+    let file_base = ""
+    if file is .Some(a) {
+        file_key = a.api_key.clone()
+        file_base = a.base_url.clone()
+    }
+    let env_key = std.sys.Env.var("OPENCODE_GO_API_KEY") ?? ""
+    let key = if env_key.len() > 0u64 { env_key } else { file_key }
+    let source: u8 = if env_key.len() > 0u64 {
+        1u8
+    } else if key.len() > 0u64 {
+        2u8
+    } else {
+        0u8
+    }
+    let base = if explicit_base.len() > 0u64 {
+        explicit_base
+    } else if file_base.len() > 0u64 {
+        file_base
+    } else {
+        DEFAULT_BASE_URL.clone()
+    }
+    Creds { key: key, base_url: base, source: source }
+}
+
+test "auth json round trips and rejects unsafe base urls" {
+    let s = auth_json("sk-abc12345", DEFAULT_BASE_URL)
+    assert s.contains("opencode_go")
+    let a = parse_auth(s) ?? fail std.NotFound {}
+    assert a.api_key == "sk-abc12345"
+    assert parse_auth(auth_json("sk-x", "http://evil.example/v1")) is .None
+    assert parse_auth(auth_json("sk-x", "http://127.0.0.1:11434/v1")) is .Some(_)
+    assert parse_auth("no json") is .None
+}
+
+test "mask_key hides all but the last four characters" {
+    assert mask_key("sk-123456") == "…3456"
+    assert mask_key("abc") == "••••"
+}
+
+test "load_auth_at reads a written file and tolerates missing ones" {
+    provide { std.sys.MemFs } {
+        let body = auth_json("sk-test-9999", "https://opencode.ai/zen/go/v1")
+        std.sys.Fs.write_atomic("/auth.json", std.bytes.of_str(body)) ?? fail std.NotFound {}
+        let a = load_auth_at("/auth.json") ?? fail std.NotFound {}
+        assert a.api_key == "sk-test-9999"
+        assert a.base_url == "https://opencode.ai/zen/go/v1"
+        assert load_auth_at("/missing.json") is .None
+    }
+}

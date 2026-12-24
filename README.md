@@ -24,13 +24,13 @@ inspirado en el modelo de durabilidad y extensiones de [Pi Durable](https://eare
 
 ## Capturas
 
-| Bienvenida | Aprobación | Conversación |
+| Bienvenida | Login (`/login`) | Conversación |
 |---|---|---|
-| ![bienvenida](docs/screenshots/welcome.png) | ![aprobación](docs/screenshots/approval.png) | ![conversación](docs/screenshots/conversation.png) |
+| ![bienvenida](docs/screenshots/welcome.png) | ![login](docs/screenshots/login.png) | ![conversación](docs/screenshots/conversation.png) |
 
-| Streaming | Paleta de comandos | Tema claro (`HEMO_THEME=light`) |
+| Aprobación | Paleta de comandos | Tema claro (`HEMO_THEME=light`) |
 |---|---|---|
-| ![streaming](docs/screenshots/streaming.png) | ![paleta](docs/screenshots/palette.png) | ![tema claro](docs/screenshots/light.png) |
+| ![aprobación](docs/screenshots/approval.png) | ![paleta](docs/screenshots/palette.png) | ![tema claro](docs/screenshots/light.png) |
 
 ## Instalación
 
@@ -72,8 +72,11 @@ blood build --release hemo.cli.main -o target/hemo
 ## Uso
 
 ```sh
-export OPENCODE_GO_API_KEY=sk-...           # OpenCode Go (OpenAI-compatible)
+hemo login                                  # conecta tu cuenta de OpenCode Go (valida la key y la guarda 0600)
 hemo                                        # TUI de pantalla completa
+hemo auth status                            # de dónde sale la credencial: env | archivo | ninguna
+hemo logout                                 # borra la credencial guardada
+
 hemo tui --autonomous                       # TUI con todo aprobado (control total)
 hemo tui --read-only                        # TUI solo lectura
 hemo tui --model deepseek-v4.1-flash --max-turns 24
@@ -84,6 +87,11 @@ hemo run -p "Crea hola.txt con 'hola' y léelo" --autonomous
 hemo run -p "..." --format jsonl            # eventos: text_delta, tool_start, tool_result, done…
 ```
 
+Credenciales: precedencia `--base-url` / flag > `OPENCODE_GO_API_KEY` (env) >
+`~/.config/hemo/auth.json` (0600, escrito atómicamente). Dentro de la TUI, `/login` (o pulsar
+Enter sin credenciales) abre el modal de conexión: la key se enmascara al escribirla, se valida
+contra `GET /models` y se guarda sin reiniciar la sesión. `/logout` la borra.
+
 Para un modelo local (Ollama, vLLM) usa `--base-url http://127.0.0.1:11434/v1` (no requiere API key).
 
 ### TUI
@@ -92,7 +100,7 @@ Para un modelo local (Ollama, vLLM) usa `--base-url http://127.0.0.1:11434/v1` (
 |---|---|
 | `Enter` | enviar (o encolar `steer` si el agente está ocupado) |
 | `Alt+Enter` / `Shift+Enter` | nueva línea en el compositor |
-| `Ctrl+P` | paleta: `/new` `/read-only` `/ask` `/autonomous` `/help` `/quit` |
+| `Ctrl+P` | paleta: `/new` `/read-only` `/ask` `/autonomous` `/help` `/login` `/logout` `/quit` |
 | `Ctrl+O` | expandir/colapsar el último bloque de razonamiento o tool |
 | `PgUp` / `PgDn` | mover la conversación (el seguimiento del final se reactiva al volver abajo) |
 | `Esc` | cerrar overlay → abortar el turno → limpiar la entrada |
@@ -134,7 +142,8 @@ pkg/stdtools  hemo.stdtools  tools nativas: read, write, edit, bash (replay poli
 - [x] Fase 0 — spike de toolchain, TUI y TLS+SSE nativos
 - [x] Fase 1 — `run -p` con streaming real y parser SSE testeado
 - [x] Fase 2 — loop multi-turno, tools, permisos, modos
-- [x] Fase 4a — TUI de pantalla completa (en curso de pulido)
+- [x] Fase 4a — TUI de pantalla completa
+- [x] Fase 4b — rediseño visual (paleta, columna de 92, mini-markdown, tools legibles) + `/login` con auth.json 0600
 - [ ] Fase 3 — durabilidad JSONL: sesiones persistentes, `resume` tras crash, `fork`, compaction
 - [ ] Plugins nivel 1 (TOML/Markdown declarativos: secciones, command tools, hooks)
 - [ ] Plugins nivel 2 (cliente MCP stdio)

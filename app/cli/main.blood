@@ -1,6 +1,6 @@
 namespace hemo.cli
 
-const VERSION: str = "0.4.0"
+const VERSION: str = "0.5.0"
 const DEFAULT_BASE_URL: str = "https://opencode.ai/zen/go/v1"
 const DEFAULT_MODEL: str = "deepseek-v4.1-flash"
 const DEFAULT_MAX_TURNS: u32 = 16
@@ -12,7 +12,11 @@ pub struct Exit {
 }
 
 fn usage() -> str {
-    "hemo 0.4.0 — harness agéntico mínimo\nuso:\n  hemo                 abre la TUI (pantalla completa)\n  hemo tui [opciones]  abre la TUI con --model, --base-url, --max-turns, --autonomous, --read-only\n  hemo run -p \"<prompt>\" [opciones]   modo headless (text|jsonl)\n  hemo --version | --help\nopciones:\n  --model M            modelo (def. deepseek-v4.1-flash)\n  --format text|jsonl  salida de run (def. text)\n  --base-url URL       endpoint OpenAI-compatible (def. OpenCode Go)\n  --max-turns N        vueltas máximas del loop (def. 16)\n  --autonomous         modo autónomo: todo aprobado sin preguntar (control total)\n  --read-only          solo herramientas de lectura\n  (por defecto ask: lectura auto; write/edit/bash piden confirmación)\n  HEMO_THEME=light     tema claro en la TUI\nherramientas: read, write, edit, bash\n"
+    "hemo 0.5.0 — harness agéntico mínimo\nuso:\n  hemo                       abre la TUI\n  hemo login                 conecta tu cuenta de OpenCode Go (guarda ~/.config/hemo/auth.json)\n  hemo logout                borra la credencial guardada\n  hemo auth status           muestra la fuente de la credencial (env | archivo | ninguna)\n  hemo tui [opciones]        TUI con --model, --base-url, --max-turns, --autonomous, --read-only\n  hemo run -p \"<prompt>\"     modo headless (--format text|jsonl)\n  hemo --version | --help\nopciones:\n  --model M            modelo (def. deepseek-v4.1-flash)\n  --format text|jsonl  salida de run (def. text)\n  --base-url URL       endpoint OpenAI-compatible (def. OpenCode Go)\n  --max-turns N        vueltas máximas del loop (def. 16)\n  --autonomous         modo autónomo: todo aprobado sin preguntar (control total)\n  --read-only          solo herramientas de lectura\n  HEMO_THEME=light     tema claro en la TUI\nherramientas: read, write, edit, bash\ncredencial: --base-url > OPENCODE_GO_API_KEY > ~/.config/hemo/auth.json\n"
+}
+
+fn die(code: u8) needs { std.os.Libc } {
+    std.os.exit(code)
 }
 
 fn out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -25,13 +29,6 @@ fn emit(s: str) needs { std.sys.Stdio } {
         std.sys.Stdio.write_out(s)?
     } catch {
         std.sys.IoError { .. } => ()
-    }
-}
-
-fn need_key() -> str needs { std.sys.Env } fails { std.NotFound } {
-    match std.sys.Env.var("OPENCODE_GO_API_KEY") {
-        .Some(k) => k,
-        .None => fail std.NotFound {}
     }
 }
 
@@ -98,6 +95,7 @@ fn run_prompt(args: Vec<str>) -> u8
     let model = DEFAULT_MODEL.clone()
     let format = "text".clone()
     let base_url = DEFAULT_BASE_URL.clone()
+    let base_url_set = false
     let max_turns: u32 = DEFAULT_MAX_TURNS
     let mode = hemo.core.PermissionMode.Ask
     let i: u64 = 1
@@ -145,6 +143,7 @@ fn run_prompt(args: Vec<str>) -> u8
             match next_val(args, i) {
                 .Some(v) => {
                     base_url = v
+                    base_url_set = true
                     i += 2
                 }
                 .None => {
@@ -188,11 +187,14 @@ fn run_prompt(args: Vec<str>) -> u8
         std.sys.Stdio.eprintln("hemo: falta -p \"<prompt>\"")
         return 2
     }
-    let allow_local = base_url.starts_with("http://127.0.0.1") || base_url.starts_with("http://localhost") || base_url.starts_with("http://[::1]")
-    let key = if base_url.contains("opencode.ai/") {
-        need_key()?
-    } else {
-        std.sys.Env.var("OPENCODE_GO_API_KEY") ?? ""
+    let explicit = if base_url_set { base_url.clone() } else { "".clone() }
+    let creds = resolve_creds(explicit)
+    base_url = creds.base_url.clone()
+    let key = creds.key.clone()
+    let allow_local = is_local_url(base_url.clone())
+    if base_url.contains("opencode.ai/") && key.len() == 0u64 {
+        std.sys.Stdio.eprintln("hemo: falta API key: ejecuta `hemo login` o exporta OPENCODE_GO_API_KEY")
+        return 2
     }
     let cwd = std.sys.Env.var("PWD") ?? "."
     let child_env = tui_child_env()
@@ -321,7 +323,81 @@ fn run_prompt(args: Vec<str>) -> u8
     }
 }
 
-pub fn main() fails { std.sys.IoError, http.ClientError, http.InvalidHeader, std.json.Bad, hemo.provider.Error, Exit, std.NotFound, std.os.Errno } {
+fn cmd_login(args: Vec<str>) -> u8
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.os.Libc }
+    fails { std.sys.IoError, std.os.Errno, std.NotFound } {
+    let explicit = ""
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args.get(i) ?? ""
+        if a == "--base-url" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    explicit = v
+                    i += 2u64
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --base-url")
+                    return 2u8
+                }
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    let creds = resolve_creds(explicit)
+    let base_url = creds.base_url.clone()
+    if !validate_base_url(base_url.clone()) {
+        std.sys.Stdio.eprintln("hemo: base-url insegura '$base_url' (usa https:// o loopback)")
+        return 2u8
+    }
+    out("Conecta tu cuenta de OpenCode Go.\nPega tu API key (sk-…) y pulsa Enter: ")?
+    let buf = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut buf)?
+    let key = (buf.to_str() ?? "").trim()
+    if n == 0u64 || key.len() == 0u64 {
+        std.sys.Stdio.eprintln("\nhemo: no se leyó ninguna key")
+        return 2u8
+    }
+    let sid = std.Uuid.v7().text()?
+    let chk = hemo.provider.verify_key(base_url.clone(), key.clone(), sid, is_local_url(base_url.clone()))
+    if !chk.ok {
+        std.sys.Stdio.eprintln("hemo: ${chk.message}")
+        return 1u8
+    }
+    save_auth_at(auth_dir(), auth_path(), key.clone(), base_url.clone())?
+    out("✓ cuenta conectada · ${mask_key(key.clone())}\n  guardada en ${auth_path()} (0600)\n")?
+    return 0u8
+}
+
+fn cmd_logout() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    remove_auth_at(auth_path())
+    out("✓ sesión cerrada: se borró ${auth_path()}\n")?
+    return 0u8
+}
+
+fn cmd_auth_status() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let creds = resolve_creds("")
+    let src = if creds.source == 1u8 {
+        "env OPENCODE_GO_API_KEY".clone()
+    } else if creds.source == 2u8 {
+        auth_path()
+    } else {
+        "ninguna".clone()
+    }
+    let shown = if creds.key.len() > 0u64 {
+        mask_key(creds.key.clone())
+    } else {
+        "—".clone()
+    }
+    out("cuenta:    OpenCode Go\nfuente:    ${src}\nkey:       ${shown}\nbase_url:  ${creds.base_url}\n")?
+    if creds.source == 0u8 {
+        return 1u8
+    }
+    return 0u8
+}
+
+pub fn main() fails { std.sys.IoError, http.ClientError, http.InvalidHeader, std.json.Bad, hemo.provider.Error, std.NotFound, std.os.Errno } {
     provide {
         std.sys.Host, std.tasks.PoolTasks, http.tls.Live, http.DnsLookup,
         std.os.Libc, std.os.ExitCleanup,
@@ -330,22 +406,48 @@ pub fn main() fails { std.sys.IoError, http.ClientError, http.InvalidHeader, std
         let args = std.os.args()
         if args.len() == 0 {
             let o = parse_tui_opts(args)
-            let code = run_tui(o.model, o.base_url, hemo.tui.mode_from_u8(o.mode), o.max_turns)
+            let code = run_tui(o.model, o.base_url, o.base_url_set, hemo.tui.mode_from_u8(o.mode), o.max_turns)
             if code != 0u8 {
-                fail Exit { code: code }
+                die(code)
             }
             return
         }
         let cmd = args.get(0) ?? ""
+        if cmd == "login" {
+            let code = cmd_login(args)?
+            if code != 0u8 {
+                die(code)
+            }
+            return
+        }
+        if cmd == "logout" {
+            let code = cmd_logout()?
+            if code != 0u8 {
+                die(code)
+            }
+            return
+        }
+        if cmd == "auth" {
+            let sub = args.get(1) ?? ""
+            if sub == "status" {
+                let code = cmd_auth_status()?
+                if code != 0u8 {
+                    die(code)
+                }
+                return
+            }
+            out(usage())?
+            die(2u8)
+        }
         if cmd == "tui" {
             let o = parse_tui_opts(args)
             if !o.ok {
                 out(usage())?
-                fail Exit { code: 2 }
+                die(2u8)
             }
-            let code = run_tui(o.model, o.base_url, hemo.tui.mode_from_u8(o.mode), o.max_turns)
+            let code = run_tui(o.model, o.base_url, o.base_url_set, hemo.tui.mode_from_u8(o.mode), o.max_turns)
             if code != 0u8 {
-                fail Exit { code: code }
+                die(code)
             }
             return
         }
@@ -360,15 +462,15 @@ pub fn main() fails { std.sys.IoError, http.ClientError, http.InvalidHeader, std
         if cmd == "run" {
             let code = run_prompt(args)?
             if code != 0 {
-                fail Exit { code: code }
+                die(code)
             }
             return
         }
         if cmd == "resume" {
             out("hemo: resume llegará en la Fase 3 (durabilidad)\n")?
-            fail Exit { code: 2 }
+            die(2u8)
         }
         out(usage())?
-        fail Exit { code: 2 }
+        die(2u8)
     }
 }
