@@ -22,6 +22,16 @@ inspirado en el modelo de durabilidad y extensiones de [Pi Durable](https://eare
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
+## Capturas
+
+| Bienvenida | Aprobación | Conversación |
+|---|---|---|
+| ![bienvenida](docs/screenshots/welcome.png) | ![aprobación](docs/screenshots/approval.png) | ![conversación](docs/screenshots/conversation.png) |
+
+| Streaming | Paleta de comandos | Tema claro (`HEMO_THEME=light`) |
+|---|---|---|
+| ![streaming](docs/screenshots/streaming.png) | ![paleta](docs/screenshots/palette.png) | ![tema claro](docs/screenshots/light.png) |
+
 ## Instalación
 
 Linux x86-64 (v3) o macOS 15+ arm64, con Clang 16+ (`xcode-select --install` en macOS):
