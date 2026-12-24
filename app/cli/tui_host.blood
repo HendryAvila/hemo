@@ -113,7 +113,21 @@ fn tui_emit_stream(ui_ch: std.sync.Channel<hemo.tui.Msg>, waker: terminal.Waker,
     let _ = waker.wake()
 }
 
-fn tui_registry() -> hemo.core.ToolRegistry {
+fn plugin_dirs() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let cwd = std.sys.Env.var("PWD") ?? ""
+    if cwd.len() > 0u64 {
+        dirs.push("${cwd}/.hemo/plugins")
+    }
+    dirs.push("${config_base()}/hemo/plugins")
+    let src = source_dir()
+    if src.len() > 0u64 {
+        dirs.push("${src}/plugins")
+    }
+    dirs
+}
+
+fn tui_registry(pregs: hemo.plugins.PluginRegistry) -> hemo.core.ToolRegistry {
     let r = hemo.core.ToolRegistry.new()
     let specs = hemo.stdtools.specs()
     for k in 0..specs.len() {
@@ -121,7 +135,35 @@ fn tui_registry() -> hemo.core.ToolRegistry {
             r.register(sp)
         }
     }
+    let pspecs = hemo.plugins.specs(pregs)
+    for k in 0..pspecs.len() {
+        if pspecs.get_cloned(k) is .Some(sp) {
+            r.register(sp)
+        }
+    }
     r
+}
+
+fn tui_run_pending(mut s: hemo.tui.AppState, pregs: hemo.plugins.PluginRegistry, cwd: str, env: Vec<str>) needs { std.sys.Process } {
+    let code = s.take_pending_cmd()
+    if code < 100u32 {
+        return
+    }
+    let idx = (code - 100u32).to_u64()
+    if idx >= pregs.commands.len() {
+        return
+    }
+    let c = match pregs.commands.get_cloned(idx) {
+        .Some(v) => v,
+        .None => return,
+    }
+    let out = hemo.plugins.run_command(pregs, c.name.clone(), cwd, env)
+    let body = if out.output.len() > 0u64 { out.output } else if out.ok { "(sin salida)".clone() } else { "el comando del plugin falló".clone() }
+    let _ = hemo.tui.update(mut s, hemo.tui.Msg.PluginView {
+        title: c.name.clone(),
+        text: hemo.plugins.clip_text(body, 60_000u64),
+        is_error: !out.ok,
+    })
 }
 
 /// System prompt plus a pointer to the editable source tree (self-modification hint).
@@ -275,6 +317,7 @@ fn tui_stream_turn(
 fn tui_run_turn(
     mut st: hemo.core.LoopState,
     registry: hemo.core.ToolRegistry,
+    pregs: hemo.plugins.PluginRegistry,
     cmd_ch: std.sync.Channel<hemo.tui.WorkerCmd>,
     ui_ch: std.sync.Channel<hemo.tui.Msg>,
     waker: terminal.Waker,
@@ -336,7 +379,11 @@ fn tui_run_turn(
                     call_id: call.id.clone(), name: call.name.clone(), summary: hemo.tui.summarize_tool(call.name.clone(), call.args_json.clone()),
                 })
                 let t0 = std.perf.now_ns()
-                let res = hemo.stdtools.run(call.name.clone(), call.args_json.clone(), cwd.clone(), env.clone())
+                let res = if call.name.contains(".") {
+                    hemo.plugins.run_tool(pregs, call.name.clone(), call.args_json.clone(), cwd.clone(), env.clone())
+                } else {
+                    hemo.stdtools.run(call.name.clone(), call.args_json.clone(), cwd.clone(), env.clone())
+                }
                 let elapsed = std.perf.now_ns() - t0
                 let ms = elapsed / 1_000_000u64
                 tui_emit(ui_ch, waker, hemo.tui.Msg.ToolEnd {
@@ -379,8 +426,10 @@ fn tui_worker(
     auth_dir: str,
     auth_path: str,
     sys_prompt: str,
+    plugin_dirs: Vec<str>,
 ) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.os.Libc, terminal.TermWakeSys } {
-    let registry = tui_registry()
+    let pregs = hemo.plugins.load(plugin_dirs.clone())
+    let registry = tui_registry(pregs)
     let fresh: Option<hemo.core.LoopState> = try {
         Option.Some(tui_new_loop(model.clone(), mode, max_turns, sys_prompt.clone())?)
     } catch {
@@ -404,7 +453,7 @@ fn tui_worker(
         match cmd {
             .Submit { text } => {
                 st.submit(text)
-                let _ = tui_run_turn(mut st, registry, cmd_ch, ui_ch, waker, cur_base.clone(), cur_key.clone(), cur_model.clone(), cwd.clone(), env.clone(), cur_allow)
+                let _ = tui_run_turn(mut st, registry, pregs, cmd_ch, ui_ch, waker, cur_base.clone(), cur_key.clone(), cur_model.clone(), cwd.clone(), env.clone(), cur_allow)
             }
             .Steer { text } => st.steer(text),
             .Approval { .. } => (),
@@ -477,7 +526,9 @@ pub fn run_tui(model: str, model_set: bool, base_url: str, base_url_set: bool, m
     let env = tui_child_env()
     let adir = auth_dir()
     let apath = auth_path()
-    let sys_prompt = system_prompt()
+    let pd = plugin_dirs()
+    let pregs = hemo.plugins.load(pd.clone())
+    let sys_prompt = "${system_prompt()}${hemo.plugins.prompt_sections(pregs)}"
     let has_auth = eff_key.len() > 0u64
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
@@ -490,16 +541,23 @@ pub fn run_tui(model: str, model_set: bool, base_url: str, base_url_set: bool, m
     if parse_hex_color(cfg_accent.clone()) is .Some(hx) {
         state.set_accent(hx)
     }
+    let pcmds: Vec<hemo.tui.PluginCmdInfo> = []
+    for i in 0..pregs.commands.len() {
+        if pregs.commands.get_cloned(i) is .Some(c) {
+            pcmds.push(hemo.tui.PluginCmdInfo { id: 100u32 + i.to_u32(), name: c.name.clone(), hint: c.description.clone() })
+        }
+    }
+    state.set_plugin_cmds(pcmds)
     let rt = tui.Runtime.new<hemo.tui.Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let code = scope {
         let task = fork {
-            tui_worker(cmd_ch, ui_ch, waker, eff_base.clone(), eff_key.clone(), eff_model.clone(), max_turns, mode, allow_local, cwd.clone(), env.clone(), adir.clone(), apath.clone(), sys_prompt.clone())
+            tui_worker(cmd_ch, ui_ch, waker, eff_base.clone(), eff_key.clone(), eff_model.clone(), max_turns, mode, allow_local, cwd.clone(), env.clone(), adir.clone(), apath.clone(), sys_prompt.clone(), pd.clone())
         }
         let rc = tui.run(
             mut rt, mut state, config, wch, ui_ch,
             { mut s, mut v => hemo.tui.draw(mut s, mut v) },
-            { mut s, move msg => { let act = hemo.tui.update(mut s, move msg); tui_drain(mut s, cmd_ch, waker); act } },
-            { mut s, ev, raw => { let act = hemo.tui.on_event(mut s, ev, raw); tui_drain(mut s, cmd_ch, waker); act } },
+            { mut s, move msg => { let act = hemo.tui.update(mut s, move msg); tui_drain(mut s, cmd_ch, waker); tui_run_pending(mut s, pregs, cwd.clone(), env.clone()); act } },
+            { mut s, ev, raw => { let act = hemo.tui.on_event(mut s, ev, raw); tui_drain(mut s, cmd_ch, waker); tui_run_pending(mut s, pregs, cwd.clone(), env.clone()); act } },
         )
         let _ = std.sync.Channel.try_send(cmd_ch, hemo.tui.WorkerCmd.Shutdown)
         let _ = waker.wake()

@@ -213,14 +213,21 @@ fn run_prompt(args: Vec<str>) -> u8
     let cwd = std.sys.Env.var("PWD") ?? "."
     let child_env = tui_child_env()
     let sid = std.Uuid.v7().text()?
+    let pregs = hemo.plugins.load(plugin_dirs())
     let session = hemo.core.Session.new(sid, "opencode".clone(), model.clone())
     let st = hemo.core.LoopState.new(session, max_turns, mode)
-    st.session.push_system(system_prompt())
+    st.session.push_system("${system_prompt()}${hemo.plugins.prompt_sections(pregs)}")
     st.session.push_user(prompt.clone())
     let registry = hemo.core.ToolRegistry.new()
     let all_specs = hemo.stdtools.specs()
     for k in 0..all_specs.len() {
         if all_specs.get_cloned(k) is .Some(sp) {
+            registry.register(sp)
+        }
+    }
+    let pspecs = hemo.plugins.specs(pregs)
+    for k in 0..pspecs.len() {
+        if pspecs.get_cloned(k) is .Some(sp) {
             registry.register(sp)
         }
     }
@@ -304,7 +311,11 @@ fn run_prompt(args: Vec<str>) -> u8
                 } else {
                     std.sys.Stdio.eprintln("→ ${call.name} ${clip(call.args_json.clone(), 120)}")
                 }
-                let res = hemo.stdtools.run(call.name.clone(), call.args_json.clone(), cwd.clone(), child_env.clone())
+                let res = if call.name.contains(".") {
+                    hemo.plugins.run_tool(pregs, call.name.clone(), call.args_json.clone(), cwd.clone(), child_env.clone())
+                } else {
+                    hemo.stdtools.run(call.name.clone(), call.args_json.clone(), cwd.clone(), child_env.clone())
+                }
                 if jsonl {
                     out("{\"type\":\"tool_result\",\"tool\":${std.json.encode(call.name.clone())},\"is_error\":${jbool(res.is_error)},\"output\":${std.json.encode(clip(res.output.clone(), 4000))}}\n")?
                 } else {

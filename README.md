@@ -128,6 +128,17 @@ Para un modelo local (Ollama, vLLM) usa `--base-url http://127.0.0.1:11434/v1` (
 - Hoja de ruta de extensión (plugins declarativos TOML/MD, paquetes Blood, MCP): ver
   [`docs/EXTENDING.md`](docs/EXTENDING.md).
 
+## Plugins (sin compilar)
+
+Una carpeta con `plugin.json` en `~/.config/hemo/plugins/<id>/`, `./.hemo/plugins/<id>/` o
+`<fuente>/plugins/` aporta **herramientas** al agente (`<plugin>.<tool>`), **comandos** en la
+paleta (`Ctrl+P`, con panel de salida con scroll) y **texto de prompt**. `argv` sin shell, tokens
+`{arg}` y `{plugin_dir}`; `replay: "safe"` = solo lectura auto-aprobada, `"unsafe"` = pide permiso.
+
+Incluidos como ejemplo: `git-diff` (tools `git-diff.show/.stat/.file` + `/diff` y `/diff-stat`)
+y `motion` (tool `motion.render` que genera una animación HTML autocontenida).
+Contrato completo y cómo crear uno: [`docs/PLUGINS.md`](docs/PLUGINS.md).
+
 ## Arquitectura
 
 ```
@@ -160,7 +171,8 @@ pkg/stdtools  hemo.stdtools  tools nativas: read, write, edit, bash (replay poli
 - [x] Fase 4b — rediseño visual (paleta, columna de 92, mini-markdown, tools legibles) + `/login` con auth.json 0600
 - [ ] Fase 3 — durabilidad JSONL: sesiones persistentes, `resume` tras crash, `fork`, compaction
 - [x] Auto-modificación: `hemo build` (check+tests+build atómico con backup) + `config.json`
-- [ ] Plugins nivel 1 (TOML/Markdown declarativos: secciones, command tools, hooks)
+- [x] Plugins v1: `plugin.json` declarativo (tools con argv sin shell, comandos de paleta con panel, prompt); ejemplos `git-diff` y `motion`
+- [ ] Plugins v1.1: hooks (`on_submit`, `after_tool`), TOML/MD, previews en la TUI
 - [ ] Plugins nivel 2 (cliente MCP stdio)
 - [ ] Extensión del protocolo: tool calls múltiples en paralelo, `glob`/`grep`
 - [ ] Benchmarks reproducibles y `hemo rpc --stdio`

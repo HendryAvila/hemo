@@ -1,0 +1,8 @@
+Package {
+    name: "hemo.plugins"
+    version: "0.1.0"
+    caps: [.Fs, .Process]
+    deps: [
+        Dep { name: "hemo.core" }
+    ]
+}

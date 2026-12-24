@@ -1,0 +1,29 @@
+{
+  "name": "motion",
+  "description": "Animaciones HTML autocontenidas a partir de texto",
+  "prompt": "El plugin motion agrega la herramienta motion.render: convierte un texto en una animación HTML autocontenida (CSS keyframes, sin dependencias) y devuelve la ruta del archivo generado. Para animaciones más ricas, edita plugins/motion/render.sh o cambia su argv en plugins/motion/plugin.json para llamar a tu propio motor (Manim, HyperFrames, Remotion).",
+  "tools": [
+    {
+      "name": "render",
+      "description": "Crea una animación HTML autocontenida a partir de un texto y devuelve la ruta del archivo.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "texto principal de la animación"
+          }
+        },
+        "required": [
+          "text"
+        ]
+      },
+      "argv": [
+        "/bin/sh",
+        "{plugin_dir}/render.sh",
+        "{text}"
+      ],
+      "replay": "unsafe"
+    }
+  ]
+}

@@ -26,6 +26,7 @@ pub enum Msg {
     WorkerError { message: str },
     Aborted,
     SessionReset { short_id: str, model: str },
+    PluginView { title: str, text: str, is_error: bool },
     AuthSaved { last4: str },
     AuthError { message: str },
     AuthLoggedOut,
@@ -41,6 +42,19 @@ pub enum OverlayKind {
     Palette,
     Help,
     Login,
+    PluginView,
+}
+
+pub struct PluginCmdInfo {
+    pub id: u32,
+    pub name: str,
+    pub hint: str,
+}
+
+pub struct PaletteEntry {
+    pub id: u32,
+    pub title: str,
+    pub hint: str,
 }
 
 @derive(Copy, Eq, std.Show)
@@ -106,6 +120,12 @@ pub struct AppState {
     pub login_error: str,
     pub first_session: bool,
     pub accent_hex: Option<u32>,
+    pub plugin_cmds: Vec<PluginCmdInfo>,
+    pub pending_cmd: u32,
+    pub view_title: str,
+    pub view_text: str,
+    pub view_scroll: i64,
+    pub view_is_error: bool,
 }
 
 pub fn AppState.new(move model: str, move short_id: str, mode: u8, light: bool) -> AppState {
@@ -143,9 +163,27 @@ pub fn AppState.new(move model: str, move short_id: str, mode: u8, light: bool) 
         login_error: "",
         first_session: true,
         accent_hex: Option.None,
+        plugin_cmds: [],
+        pending_cmd: 0u32,
+        view_title: "",
+        view_text: "",
+        view_scroll: 0i64,
+        view_is_error: false,
     }
     st.list.set_follow_tail(true, 16i64)
     st
+}
+
+/// Palette commands contributed by plugins (ids 100+).
+pub fn AppState.set_plugin_cmds(mut s: AppState, cmds: Vec<PluginCmdInfo>) {
+    s.plugin_cmds = cmds.clone()
+}
+
+/// Host takes the plugin command the user chose in the palette (0 = none).
+pub fn AppState.take_pending_cmd(mut s: AppState) -> u32 {
+    let c = s.pending_cmd
+    s.pending_cmd = 0u32
+    c
 }
 
 /// Optional accent color override from ~/.config/hemo/config.json.
@@ -549,17 +587,45 @@ pub fn palette_hint(id: u64) -> str {
     }
 }
 
-pub fn palette_hits(q: str) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for id in 1u64..=8u64 {
-        if q.len() == 0u64 || palette_title(id).contains(q) {
-            out.push(id)
+pub fn palette_entries(s: AppState) -> Vec<PaletteEntry> {
+    let out: Vec<PaletteEntry> = []
+    for id in 1u32..=8u32 {
+        out.push(PaletteEntry { id: id, title: palette_title(id.to_u64()), hint: palette_hint(id.to_u64()) })
+    }
+    for i in 0..s.plugin_cmds.len() {
+        let c = s.plugin_cmds.get_cloned(i) ?? PluginCmdInfo { id: 0u32, name: "", hint: "" }
+        out.push(PaletteEntry { id: c.id, title: c.name.clone(), hint: c.hint.clone() })
+    }
+    out
+}
+
+pub fn palette_entry(s: AppState, id: u32) -> PaletteEntry {
+    let entries = palette_entries(s)
+    for i in 0..entries.len() {
+        if entries[i].id == id {
+            return entries.get_cloned(i) ?? PaletteEntry { id: id, title: "", hint: "" }
+        }
+    }
+    PaletteEntry { id: id, title: "", hint: "" }
+}
+
+pub fn palette_hits(s: AppState, q: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let entries = palette_entries(s)
+    for i in 0..entries.len() {
+        if q.len() == 0u64 || entries[i].title.contains(q.clone()) || entries[i].hint.contains(q.clone()) {
+            out.push(entries[i].id)
         }
     }
     out
 }
 
 fn run_palette_cmd(mut s: AppState, id: u64) -> tui.Action {
+    if id >= 100u64 {
+        s.overlay = .Closed
+        s.pending_cmd = id.to_u32()
+        return .Redraw
+    }
     match id {
         1u64 => {
             s.outbox.push(WorkerCmd.NewSession)
@@ -712,6 +778,15 @@ pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
             s.first_session = false
             .Redraw
         }
+        .PluginView { title, text, is_error } => {
+            s.overlay = .PluginView
+            s.view_title = title
+            s.view_text = text
+            s.view_scroll = 0i64
+            s.view_is_error = is_error
+            s.toast = "".clone()
+            .Redraw
+        }
         .AuthSaved { last4 } => {
             s.auth_present = true
             s.auth_validating = false
@@ -810,7 +885,7 @@ fn palette_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
         s.overlay = .Closed
         return .Redraw
     }
-    let hits = palette_hits(s.palette_query.text())
+    let hits = palette_hits(s, s.palette_query.text())
     if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
         if s.palette_sel > 0u64 {
             s.palette_sel -= 1u64
@@ -827,7 +902,7 @@ fn palette_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
         if s.palette_sel < hits.len() {
             if hits.get_cloned(s.palette_sel) is .Some(id) {
                 s.overlay = .Closed
-                return run_palette_cmd(mut s, id)
+                return run_palette_cmd(mut s, id.to_u64())
             }
         }
         s.overlay = .Closed
@@ -963,6 +1038,30 @@ pub fn on_event(mut s: AppState, ev: terminal.Event, raw: [u8]) -> tui.Action {
         return .Redraw
     }
     // 2. Overlays
+    if s.overlay is .PluginView {
+        if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+            || tui.matches_chord(tui.chord('q', 0), ev)
+            || tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+            s.overlay = .Closed
+            s.view_scroll = 0i64
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev)
+            || tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) {
+            s.view_scroll += 8i64
+            return .Redraw
+        }
+        if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev)
+            || tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) {
+            if s.view_scroll >= 8i64 {
+                s.view_scroll -= 8i64
+            } else {
+                s.view_scroll = 0i64
+            }
+            return .Redraw
+        }
+        return .None
+    }
     if s.overlay is .Login {
         return login_key(mut s, ev)
     }
@@ -1152,7 +1251,7 @@ test "palette filters commands, runs mode change and quit" {
     assert on_event(mut s, ev_p, b"") is .Redraw
     assert s.overlay is .Palette
     let _ = s.palette_query.insert("auto")
-    let hits = palette_hits(s.palette_query.text())
+    let hits = palette_hits(s, s.palette_query.text())
     assert hits.len() == 1
     let ev_enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }
     assert on_event(mut s, ev_enter, b"") is .Redraw
@@ -1223,7 +1322,7 @@ test "missing credentials invite login, login masks the key and emits SetAuth" {
     s.composer.clear()
     assert on_event(mut s, terminal.Event.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"") is .Redraw
     let _ = s.palette_query.insert("login")
-    assert palette_hits(s.palette_query.text()).len() == 1
+    assert palette_hits(s, s.palette_query.text()).len() == 1
     assert on_event(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"") is .Redraw
     assert s.overlay is .Login
     for ch in ["s", "k", "-", "9", "9"] {
@@ -1284,4 +1383,38 @@ test "paste events fill the login input (masked) and the composer" {
     s.composer.clear()
     assert on_event(mut s, ev2, b"x    ") is .None
     assert s.composer.text() == ""
+}
+
+test "plugin command appears in the palette and yields a pending command" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    s.set_plugin_cmds([PluginCmdInfo { id: 100u32, name: "/diff".clone(), hint: "ver cambios del repo".clone() }])
+    let entries = palette_entries(s)
+    assert entries.len() == 9
+    let hits = palette_hits(s, "/diff".clone())
+    assert hits.len() == 1 && hits[0] == 100u32
+    let ev_p = terminal.Event.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut s, ev_p, b"")
+    let _ = s.palette_query.insert("diff")
+    let ev_enter = terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut s, ev_enter, b"")
+    assert s.overlay is .Closed
+    assert s.take_pending_cmd() == 100u32
+    assert s.take_pending_cmd() == 0u32
+}
+
+test "plugin view overlay renders output and closes on Esc" {
+    let s = AppState.new("m", "sid", 0u8, false)
+    update(mut s, Msg.PluginView { title: "/diff".clone(), text: "diff --git a/x b/x\n+hola\n-mundo".clone(), is_error: false })
+    assert s.overlay is .PluginView
+    let app = tui.TestApp.new<Msg>(100u16, 30u16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("/diff")
+    assert app.contains("+hola")
+    assert app.contains("Esc cerrar")
+    let ev_down = terminal.Event.Key { code: terminal.KEY_PAGE_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut s, ev_down, b"")
+    assert s.view_scroll == 8i64
+    let ev_esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
+    let _ = on_event(mut s, ev_esc, b"")
+    assert s.overlay is .Closed
 }

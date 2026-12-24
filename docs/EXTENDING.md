@@ -49,11 +49,14 @@ y dejó `target/hemo` actualizado con backup en `target/hemo.prev`.
 Riesgos: en modo `ask` cada escritura/Bash pide aprobación; en `autonomous` no hay red de seguridad
 más que el backup y git — por eso `hemo build` corre check+tests antes de reemplazar el binario.
 
-## Nivel 2 — Plugins declarativos (roadmap)
+## Nivel 2 — Plugins declarativos (v1 hecha)
 
-`~/.config/hemo/plugins/*.toml` y `*.md`: secciones de prompt extra, *command tools* (scripts con
-esquema JSON) y hooks (`on_submit`, `after_tool`, `on_turn_end`). Sin compilar; el registro de tools
-ya existe en `hemo.core.ToolRegistry` y el contrato está en `docs/PLAN.md`.
+`~/.config/hemo/plugins/<id>/plugin.json` (o `./.hemo/plugins/…`, o `<fuente>/plugins/…`): sin
+compilar, aporta herramientas (`<plugin>.<tool>`, argv sin shell con `{arg}`/`{plugin_dir}`,
+`replay` safe/unsafe), comandos de paleta con panel de salida con scroll y texto de prompt.
+Ejemplos incluidos: `git-diff` (ver diff) y `motion` (animaciones HTML). Contrato en
+[`PLUGINS.md`](PLUGINS.md). Pendiente: hooks (`on_submit`, `after_tool`), manifiestos TOML/MD y
+previews nativas en la TUI.
 
 ## Nivel 3 — Paquetes Blood = plugins nativos (hecho, sin instalador aún)
 

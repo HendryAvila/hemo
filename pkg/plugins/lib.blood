@@ -1,0 +1,447 @@
+namespace hemo.plugins
+
+// ---------------------------------------------------------------------------
+// Declarative plugin manifests
+// ---------------------------------------------------------------------------
+// A plugin is a folder with plugin.json:
+//   {
+//     "name": "git-diff",
+//     "description": "...",
+//     "prompt": "optional guidance appended to the system prompt",
+//     "tools": [
+//       {"name": "show", "description": "...", "parameters": {JSON schema},
+//        "argv": ["git", "diff", "--", "{path}"], "replay": "safe"}
+//     ],
+//     "commands": [
+//       {"name": "/diff", "description": "...", "argv": ["git", "diff"]}
+//     ]
+//   }
+// argv is executed without a shell. Tokens: `{arg}` from the tool JSON args and
+// `{plugin_dir}` for the plugin folder. Tool names are exposed as `<plugin>.<tool>`.
+
+@derive(std.Json, std.Show)
+pub struct ManifestRaw {
+    pub name: str,
+    pub description: Option<str>,
+    pub prompt: Option<str>,
+    pub tools: Option<Vec<ToolRaw>>,
+    pub commands: Option<Vec<CmdRaw>>,
+}
+
+@derive(std.Json, std.Show)
+pub struct ToolRaw {
+    pub name: str,
+    pub description: Option<str>,
+    pub parameters: Option<std.json.Value>,
+    pub argv: Vec<str>,
+    pub replay: Option<str>,
+}
+
+@derive(std.Json, std.Show)
+pub struct CmdRaw {
+    pub name: str,
+    pub description: Option<str>,
+    pub argv: Vec<str>,
+}
+
+pub struct PluginTool {
+    pub canonical: str,
+    pub description: str,
+    pub parameters_json: str,
+    pub argv: Vec<str>,
+    pub replay: hemo.core.ReplayPolicy,
+    pub plugin_dir: str,
+}
+
+pub struct PluginCmd {
+    pub name: str,
+    pub description: str,
+    pub argv: Vec<str>,
+    pub plugin_dir: str,
+}
+
+pub struct PluginRegistry {
+    pub tools: Vec<PluginTool>,
+    pub commands: Vec<PluginCmd>,
+    pub prompts: Vec<str>,
+    pub errors: Vec<str>,
+}
+
+pub fn PluginRegistry.new() -> PluginRegistry {
+    PluginRegistry { tools: [], commands: [], prompts: [], errors: [] }
+}
+
+fn opt_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn plugin_exists(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+fn read_plugin_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let loaded: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(path.clone(), 65536u64)?
+        Option.Some(bytes.to_str() ?? "")
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    loaded
+}
+
+/// Parse one manifest text into registry entries (pure; used by loader and tests).
+pub fn add_manifest(mut reg: PluginRegistry, dir: str, text: str) {
+    let parsed: Option<ManifestRaw> = try {
+        Option.Some(std.json.decode<ManifestRaw>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option.None
+    }
+    let m = match parsed {
+        .Some(v) => v,
+        .None => {
+            reg.errors.push("plugin ilegible en ${dir} (JSON inválido o falta name)".clone())
+            return
+        }
+    }
+    let pname = m.name.clone()
+    let pdir = if dir.ends_with("/") { dir[0..dir.len() - 1u64].clone() } else { dir.clone() }
+    let prompt = opt_str(m.prompt.clone())
+    if prompt.len() > 0u64 {
+        reg.prompts.push(prompt)
+    }
+    match m.tools {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let t = list.get_cloned(i) ?? ToolRaw { name: "", description: Option.None, parameters: Option.None, argv: [], replay: Option.None }
+                if t.name.len() == 0u64 || t.argv.len() == 0u64 {
+                    reg.errors.push("plugin ${pname}: tool sin name/argv".clone())
+                } else {
+                    let params = match t.parameters.clone() {
+                        .Some(p) => std.json.Value.encode(p),
+                        .None => "{\"type\":\"object\",\"properties\":{}}".clone(),
+                    }
+                    let desc = opt_str(t.description.clone())
+                    let replay = if opt_str(t.replay.clone()) == "unsafe" {
+                        hemo.core.ReplayPolicy.UnsafeOnce
+                    } else {
+                        hemo.core.ReplayPolicy.Safe
+                    }
+                    reg.tools.push(PluginTool {
+                        canonical: "${pname}.${t.name}",
+                        description: if desc.len() > 0u64 { desc } else { "herramienta del plugin ${pname}".clone() },
+                        parameters_json: params,
+                        argv: t.argv.clone(),
+                        replay: replay,
+                        plugin_dir: pdir.clone(),
+                    })
+                }
+            }
+        }
+        .None => (),
+    }
+    match m.commands {
+        .Some(list) => {
+            for i in 0..list.len() {
+                let c = list.get_cloned(i) ?? CmdRaw { name: "", description: Option.None, argv: [] }
+                if c.name.len() == 0u64 || c.argv.len() == 0u64 {
+                    reg.errors.push("plugin ${pname}: comando sin name/argv".clone())
+                } else {
+                    let name = if c.name.starts_with("/") { c.name.clone() } else { "/${c.name}" }
+                    let desc = opt_str(c.description.clone())
+                    reg.commands.push(PluginCmd {
+                        name: name,
+                        description: if desc.len() > 0u64 { desc } else { "comando de ${pname}".clone() },
+                        argv: c.argv.clone(),
+                        plugin_dir: pdir.clone(),
+                    })
+                }
+            }
+        }
+        .None => (),
+    }
+}
+
+/// Load every `<dir>/<plugin>/plugin.json` (missing directories are ignored).
+pub fn load(dirs: Vec<str>) -> PluginRegistry needs { std.sys.Fs } {
+    let reg = PluginRegistry.new()
+    for i in 0..dirs.len() {
+        let dir = dirs.get_cloned(i) ?? ""
+        if dir.len() == 0u64 || !plugin_exists(dir.clone()) {
+            continue
+        }
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(dir.clone())?
+        } catch {
+            std.sys.IoError { .. } => []
+        }
+        for j in 0..entries.len() {
+            let ent = entries.get_cloned(j) ?? std.sys.DirEntry { name: "", kind: std.sys.FileKind.File, hidden: false }
+            let pdir = "${dir}/${ent.name}"
+            let manifest = "${pdir}/plugin.json"
+            if plugin_exists(manifest.clone()) {
+                if read_plugin_file(manifest) is .Some(text) {
+                    add_manifest(mut reg, pdir, text)
+                }
+            }
+        }
+    }
+    reg
+}
+
+/// Build ToolSpecs for `hemo.core.ToolRegistry`.
+pub fn specs(reg: PluginRegistry) -> Vec<hemo.core.ToolSpec> {
+    let out: Vec<hemo.core.ToolSpec> = []
+    for i in 0..reg.tools.len() {
+        let t = reg.tools.get_cloned(i) ?? PluginTool { canonical: "", description: "", parameters_json: "{}", argv: [], replay: hemo.core.ReplayPolicy.Safe, plugin_dir: "" }
+        out.push(hemo.core.ToolSpec {
+            name: t.canonical.clone(),
+            description: t.description.clone(),
+            parameters_json: t.parameters_json.clone(),
+            replay: t.replay,
+        })
+    }
+    out
+}
+
+fn replace_token(token: str, args: std.json.Value, plugin_dir: str) -> Option<str> {
+    if token == "plugin_dir" {
+        return Option.Some(plugin_dir.clone())
+    }
+    let got: Option<str> = try {
+        let v = args.get(token)?
+        if v.as_str() is .Some(s) {
+            Option.Some(s.clone())
+        } else if v.is_bool() || v.is_number() {
+            Option.Some(std.json.Value.encode(v))
+        } else {
+            Option.None
+        }
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    got
+}
+
+/// Expand `{arg}` / `{plugin_dir}` tokens inside argv without any shell.
+pub fn subst_argv(argv: Vec<str>, args_json: str, plugin_dir: str) -> Subst {
+    let args: std.json.Value = try {
+        std.json.Value.parse(args_json)?
+    } catch {
+        std.json.Bad { .. } => std.json.Value.parse("{}") ?? args_value_empty(),
+    }
+    let out: Vec<str> = []
+    for i in 0..argv.len() {
+        let raw = argv.get_cloned(i) ?? ""
+        let built = ""
+        let n = raw.len()
+        let pos: u64 = 0u64
+        let k: u64 = 0u64
+        while k < n {
+            let c = raw.byte(k)
+            if c == 123u8 {
+                if k > pos {
+                    built.push(raw[pos..k].clone())
+                }
+                let close = find_byte(raw, k + 1u64, 125u8)
+                if close is .Some(cl) {
+                    let token = raw[k + 1u64..cl].clone()
+                    match replace_token(token.clone(), args.clone(), plugin_dir.clone()) {
+                        .Some(val) => built.push(val),
+                        .None => {
+                            return Subst { ok: false, argv: [], error: "falta el argumento '{${token}}'".clone() }
+                        }
+                    }
+                    k = cl + 1u64
+                    pos = k
+                } else {
+                    k += 1u64
+                }
+            } else {
+                k += 1u64
+            }
+        }
+        if pos < n {
+            built.push(raw[pos..n].clone())
+        }
+        out.push(built)
+    }
+    Subst { ok: true, argv: out, error: "" }
+}
+
+pub struct Subst {
+    pub ok: bool,
+    pub argv: Vec<str>,
+    pub error: str,
+}
+
+fn args_value_empty() -> std.json.Value {
+    std.json.Value.parse("{}") ?? std.json.Value.parse("0") ?? std.json.Value.parse("null") ?? std.json.Value.parse("\"\"") ?? std.json.Value.parse("[]") ?? std.json.Value.from_u64(0u64)
+}
+
+fn find_byte(s: str, from: u64, byte: u8) -> Option<u64> {
+    let i = from
+    let n = s.len()
+    while i < n {
+        if s.byte(i) == byte {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub struct RunOut {
+    pub ok: bool,
+    pub output: str,
+}
+
+pub fn run_argv(argv: Vec<str>, cwd: str, env: Vec<str>, timeout_ms: u64) -> RunOut needs { std.sys.Process } {
+    if argv.len() == 0u64 {
+        return RunOut { ok: false, output: "argv vacío".clone() }
+    }
+    let prog = argv.get_cloned(0) ?? ""
+    let cmd = std.sys.command(prog)
+    for i in 1..argv.len() {
+        if argv.get_cloned(i) is .Some(a) {
+            std.sys.arg(mut cmd, a)
+        }
+    }
+    std.sys.in_dir(mut cmd, cwd.clone())
+    cmd.env = Option.Some(env.clone())
+    cmd.timeout_ns = timeout_ms * 1_000_000u64
+    let res: RunOut = try {
+        let o = std.sys.Process.run_status(cmd)?
+        let ok = match o.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+        let text = if o.timed_out {
+            "${o.stdout}${o.stderr}\n[timeout]".clone()
+        } else {
+            "${o.stdout}${o.stderr}"
+        }
+        RunOut { ok: ok && !o.timed_out, output: text }
+    } catch {
+        std.sys.IoError { .. } => RunOut { ok: false, output: "no se pudo ejecutar ${prog}".clone() }
+    }
+    res
+}
+
+pub fn run_tool(reg: PluginRegistry, canonical: str, args_json: str, cwd: str, env: Vec<str>) -> hemo.core.ToolCallResult needs { std.sys.Process } {
+    let idx: Option<u64> = find_tool(reg, canonical.clone())
+    let i = match idx {
+        .Some(v) => v,
+        .None => return hemo.core.ToolCallResult { output: "herramienta de plugin desconocida: ${canonical}", is_error: true },
+    }
+    let t = match reg.tools.get_cloned(i) {
+        .Some(v) => v,
+        .None => return hemo.core.ToolCallResult { output: "herramienta de plugin desconocida: ${canonical}", is_error: true },
+    }
+    let sub = subst_argv(t.argv.clone(), args_json, t.plugin_dir.clone())
+    if !sub.ok {
+        return hemo.core.ToolCallResult { output: "plugin ${canonical}: ${sub.error}", is_error: true }
+    }
+    let out = run_argv(sub.argv.clone(), cwd, env, 120_000u64)
+    hemo.core.ToolCallResult { output: clip_text(out.output.clone(), 65_536u64), is_error: !out.ok }
+}
+
+pub fn run_command(reg: PluginRegistry, name: str, cwd: str, env: Vec<str>) -> RunOut needs { std.sys.Process } {
+    for i in 0..reg.commands.len() {
+        if reg.commands[i].name == name {
+            let c = reg.commands.get_cloned(i) ?? PluginCmd { name: "", description: "", argv: [], plugin_dir: "" }
+            let sub = subst_argv(c.argv.clone(), "{}".clone(), c.plugin_dir.clone())
+            if !sub.ok {
+                return RunOut { ok: false, output: sub.error }
+            }
+            return run_argv(sub.argv.clone(), cwd, env, 60_000u64)
+        }
+    }
+    RunOut { ok: false, output: "comando de plugin desconocido: ${name}" }
+}
+
+fn find_tool(reg: PluginRegistry, canonical: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < reg.tools.len() {
+        if reg.tools[i].canonical == canonical {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+pub fn clip_text(s: str, max: u64) -> str {
+    if s.len() <= max {
+        s.clone()
+    } else {
+        let b = s.floor_char_boundary(max)
+        "${s[0..b]}…"
+    }
+}
+
+/// Text appended to the system prompt: plugin guidance, tools and palette commands.
+pub fn prompt_sections(reg: PluginRegistry) -> str {
+    if reg.tools.len() == 0u64 && reg.commands.len() == 0u64 && reg.prompts.len() == 0u64 {
+        return "".clone()
+    }
+    let out = "\n\nPlugins installados:\n"
+    for i in 0..reg.prompts.len() {
+        if reg.prompts.get_cloned(i) is .Some(p) {
+            out.push("- ${p}\n")
+        }
+    }
+    for i in 0..reg.tools.len() {
+        let t = reg.tools.get_cloned(i) ?? PluginTool { canonical: "", description: "", parameters_json: "{}", argv: [], replay: hemo.core.ReplayPolicy.Safe, plugin_dir: "" }
+        let risk = if t.replay is .Safe { "lectura" } else { "escribe" }
+        out.push("- herramienta ${t.canonical} (${risk}): ${t.description}\n")
+    }
+    for i in 0..reg.commands.len() {
+        if reg.commands.get_cloned(i) is .Some(c) {
+            out.push("- comando ${c.name}: ${c.description}\n")
+        }
+    }
+    out
+}
+
+test "manifest adds namespaced tools, commands and prompt" {
+    let reg = PluginRegistry.new()
+    add_manifest(mut reg, "/home/u/.config/hemo/plugins/diff", "{\"name\":\"git-diff\",\"prompt\":\"usa diff\",\"tools\":[{\"name\":\"show\",\"description\":\"ver diff\",\"argv\":[\"git\",\"diff\"],\"replay\":\"safe\"},{\"name\":\"write\",\"argv\":[\"echo\"],\"replay\":\"unsafe\"}],\"commands\":[{\"name\":\"diff\",\"description\":\"ver diff\",\"argv\":[\"git\",\"diff\"]}]}")
+    assert reg.errors.len() == 0
+    assert reg.tools.len() == 2
+    assert reg.tools[0].canonical == "git-diff.show"
+    assert reg.tools[0].replay is .Safe
+    assert reg.tools[1].replay is .UnsafeOnce
+    assert reg.tools[1].parameters_json.contains("object")
+    let sp = specs(reg)
+    assert sp.len() == 2 && sp[0].name == "git-diff.show"
+    assert reg.commands.len() == 1 && reg.commands[0].name == "/diff"
+    let pr = prompt_sections(reg)
+    assert pr.contains("git-diff.show") && pr.contains("/diff") && pr.contains("usa diff")
+}
+
+test "argv substitution expands args and plugin_dir without a shell" {
+    let s = subst_argv(["git".clone(), "diff".clone(), "--".clone(), "{path}".clone(), "{plugin_dir}/x".clone()], "{\"path\":\"a b.txt\",\"n\":2,\"ok\":true}", "/p/dir")
+    assert s.ok
+    assert s.argv.len() == 5
+    assert s.argv[3] == "a b.txt"
+    assert s.argv[4] == "/p/dir/x"
+    let bad = subst_argv(["{missing}".clone()], "{}".clone(), "/p")
+    assert !bad.ok && bad.error.contains("missing")
+    let num = subst_argv(["--n".clone(), "{n}".clone(), "{ok}".clone()], "{\"n\":2,\"ok\":true}", "/p")
+    assert num.ok && num.argv[1] == "2" && num.argv[2] == "true"
+}
+
+test "invalid manifest records an error instead of failing" {
+    let reg = PluginRegistry.new()
+    add_manifest(mut reg, "/x", "{nope")
+    assert reg.errors.len() == 1
+    assert reg.tools.len() == 0
+}

@@ -306,9 +306,38 @@ fn draw_overlays(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
             }
         }
     }
+    if s.overlay is .PluginView {
+        let cols = v.width().to_u64()
+        let rows = v.height().to_u64()
+        let bw = if cols > 100u64 { 100u64 } else if cols > 12u64 { cols - 8u64 } else { 6u64 }
+        let bh = if rows > 38u64 { 38u64 } else if rows > 12u64 { rows - 4u64 } else { 8u64 }
+        let inner_h = if bh > 4u64 { bh - 4u64 } else { 1u64 }
+        let line_rows = if inner_h > 2u64 { inner_h - 2u64 } else { 1u64 }
+        let lines = std.text.lines(s.view_text.clone())
+        let total = lines.len()
+        let max_scroll = if total > line_rows { (total - line_rows).to_i64() } else { 0i64 }
+        let scroll = if s.view_scroll > max_scroll { max_scroll } else if s.view_scroll < 0i64 { 0i64 } else { s.view_scroll }
+        let tcol = if s.view_is_error { pal.err } else { pal.accent }
+        let bcol = if s.view_is_error { pal.err } else { pal.border }
+        v.overlay("plugview", width: .fixed(bw.to_u16()), height: .fixed(bh.to_u16()), background: pal.panel,
+            border: .Rounded, border_color: bcol, padding: .all(1u8), gap: 0u8, align: .Start, justify: .Center) { v =>
+            v.text(s.view_title.clone(), foreground: tcol, bold: true)
+            let i = scroll.to_u64()
+            let shown: u64 = 0u64
+            while i + shown < total && shown < line_rows {
+                let line = lines.get_cloned(i + shown) ?? ""
+                v.text_untrusted(line, foreground: pal.text)
+                shown += 1u64
+            }
+            if total == 0u64 {
+                v.text("(sin salida)", foreground: pal.faint)
+            }
+            v.text("PgUp/PgDn scroll · Esc cerrar · ${total} líneas", foreground: pal.faint)
+        }
+    }
     if s.overlay is .Palette {
         let q = s.palette_query.text()
-        let hits = palette_hits(q)
+        let hits = palette_hits(s, q)
         let sel = s.palette_sel
         v.overlay("palette", width: .fixed(56u16), height: .Hug, background: pal.panel,
             border: .Rounded, border_color: pal.border, padding: .all(1u8), gap: 1u8,
@@ -324,19 +353,20 @@ fn draw_overlays(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
             v.col_keyed("plist", width: .Fill, gap: 0u8) { mut v =>
                 for j in 0..hits.len() {
                     if hits.get_cloned(j) is .Some(id) {
+                        let ent = palette_entry(s, id)
                         v.indexed(j) { mut v =>
                             if j == sel {
                                 v.row_keyed("pi", width: .Fill, gap: 1u8, background: pal.sel, padding: tui.Insets.xy(1u8, 0u8)) { v =>
-                                    v.text(palette_title(id), foreground: pal.accent, bold: true)
-                                    v.text(palette_hint(id), foreground: pal.quiet)
+                                    v.text(ent.title.clone(), foreground: pal.accent, bold: true)
+                                    v.text(ent.hint.clone(), foreground: pal.quiet)
                                 }
                             } else {
                                 v.row_keyed("pi", width: .Fill, gap: 1u8, padding: tui.Insets.xy(1u8, 0u8)) { v =>
-                                    v.text(palette_title(id), foreground: pal.text)
-                                    v.text(palette_hint(id), foreground: pal.faint)
+                                    v.text(ent.title.clone(), foreground: pal.text)
+                                    v.text(ent.hint.clone(), foreground: pal.faint)
                                 }
                             }
-                            v.on_click(Msg.RunCmd { id: id.to_u32() })
+                            v.on_click(Msg.RunCmd { id: id })
                         }
                     }
                 }

@@ -1,0 +1,78 @@
+{
+  "name": "git-diff",
+  "description": "Ver diffs del repositorio git actual",
+  "prompt": "El plugin git-diff agrega herramientas de solo lectura para revisar cambios: git-diff.show (diff completo del working tree), git-diff.stat (resumen) y git-diff.file (diff de un archivo). En la TUI, la paleta (Ctrl+P) tiene /diff y /diff-stat para ver el diff en un panel.",
+  "tools": [
+    {
+      "name": "show",
+      "description": "Muestra el diff completo del working tree (git diff).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "argv": [
+        "git",
+        "diff"
+      ],
+      "replay": "safe"
+    },
+    {
+      "name": "stat",
+      "description": "Resumen de cambios (git diff --stat).",
+      "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      },
+      "argv": [
+        "git",
+        "diff",
+        "--stat"
+      ],
+      "replay": "safe"
+    },
+    {
+      "name": "file",
+      "description": "Diff de un archivo concreto.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "ruta del archivo"
+          }
+        },
+        "required": [
+          "path"
+        ]
+      },
+      "argv": [
+        "git",
+        "diff",
+        "--",
+        "{path}"
+      ],
+      "replay": "safe"
+    }
+  ],
+  "commands": [
+    {
+      "name": "/diff",
+      "description": "ver el diff del repo en un panel",
+      "argv": [
+        "git",
+        "diff"
+      ]
+    },
+    {
+      "name": "/diff-stat",
+      "description": "resumen de cambios (--stat)",
+      "argv": [
+        "git",
+        "diff",
+        "--stat"
+      ]
+    }
+  ]
+}
