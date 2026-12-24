@@ -39,6 +39,7 @@ Desde el código:
 ```sh
 git clone https://github.com/HendryAvila/hemo && cd hemo
 # requiere blood 0.0.22 en el PATH (https://github.com/anomalyco/blood/releases)
+blood pkg fetch                             # baja las dependencias (tui, http, …)
 blood test                                  # 21 tests, sin red
 blood build --release hemo.cli.main -o target/hemo
 ```

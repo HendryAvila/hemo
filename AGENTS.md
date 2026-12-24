@@ -2,7 +2,8 @@
 
 Workspace Blood (`workspace.blood`): miembros `pkg/*` y `app/*`; toolchain fijo `0.0.22` en `workspace.blood` y `package.lock`.
 
-- Build: `blood build --release hemo.cli.main -o target/hemo` (~2 min; incremental ~30 s).
+- Build: `blood pkg fetch` (solo la primera vez en una máquina/caché nueva) y luego
+  `blood build --release hemo.cli.main -o target/hemo` (~2 min; incremental ~30 s).
 - Tests: `blood test` (21 tests, sin red). Gate: `blood check && blood lint`.
 - Docs de diseño/revisiones: `docs/`.
 - Regla: todo miembro del workspace declara `caps` explícito; `hemo.core` debe quedar en `caps: []` (sans-I/O).

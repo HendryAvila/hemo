@@ -66,6 +66,10 @@ first=$(find "$DATA_DIR/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
 [ -n "$first" ] || fail "no se encontró el directorio del código"
 mv "$first" "$DATA_DIR/src/repo"
 
+say "→ resolviendo dependencias de Blood (pkg fetch)"
+( cd "$DATA_DIR/src/repo" && "$BLOOD" pkg fetch ) \
+  || fail "no se pudieron descargar las dependencias de Blood (revisa la red)"
+
 say "→ compilando hemo (1–3 min la primera vez)"
 ( cd "$DATA_DIR/src/repo" && "$BLOOD" build --release hemo.cli.main -o "$DATA_DIR/src/hemo" ) \
   || fail "falló la compilación (¿clang 16+ instalado?)"
