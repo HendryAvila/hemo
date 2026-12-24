@@ -4,6 +4,7 @@ const TUI_EMPTY_MODEL: str = "deepseek-v4.1-flash"
 
 pub struct TuiOpts {
     pub model: str,
+    pub model_set: bool,
     pub base_url: str,
     pub base_url_set: bool,
     pub mode: u8,
@@ -14,6 +15,7 @@ pub struct TuiOpts {
 pub fn parse_tui_opts(args: Vec<str>) -> TuiOpts {
     let o = TuiOpts {
         model: DEFAULT_MODEL.clone(),
+        model_set: false,
         base_url: DEFAULT_BASE_URL.clone(),
         base_url_set: false,
         mode: 0u8,
@@ -32,6 +34,7 @@ pub fn parse_tui_opts(args: Vec<str>) -> TuiOpts {
             match next_val(args, idx) {
                 .Some(v) => {
                     o.model = v
+                    o.model_set = true
                     idx += 2u64
                 }
                 .None => {
@@ -121,10 +124,20 @@ fn tui_registry() -> hemo.core.ToolRegistry {
     r
 }
 
-fn tui_new_loop(model: str, mode: hemo.core.PermissionMode, max_turns: u32) -> hemo.core.LoopState needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
+/// System prompt plus a pointer to the editable source tree (self-modification hint).
+pub fn system_prompt() -> str needs { std.sys.Env, std.sys.Fs } {
+    let src = source_dir()
+    if src.len() > 0u64 {
+        "${DEFAULT_SYSTEM} El código fuente de hemo (incluida esta TUI y sus herramientas) está en ${src}: puedes editar pkg/* o app/* y reconstruir con `hemo build` (corre blood check + tests y guarda el binario anterior en .prev). Para cambiar tema/acento/modelo sin recompilar edita ~/.config/hemo/config.json."
+    } else {
+        DEFAULT_SYSTEM.clone()
+    }
+}
+
+fn tui_new_loop(model: str, mode: hemo.core.PermissionMode, max_turns: u32, sys: str) -> hemo.core.LoopState needs { std.sys.Random, std.sys.Clock } fails { std.os.Errno } {
     let sid = std.Uuid.v7().text()?
     let sess = hemo.core.Session.new(sid, "opencode".clone(), model.clone())
-    sess.push_system(DEFAULT_SYSTEM.clone())
+    sess.push_system(sys.clone())
     hemo.core.LoopState.new(sess, max_turns, mode)
 }
 
@@ -365,10 +378,11 @@ fn tui_worker(
     env: Vec<str>,
     auth_dir: str,
     auth_path: str,
+    sys_prompt: str,
 ) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.os.Libc, terminal.TermWakeSys } {
     let registry = tui_registry()
     let fresh: Option<hemo.core.LoopState> = try {
-        Option.Some(tui_new_loop(model.clone(), mode, max_turns)?)
+        Option.Some(tui_new_loop(model.clone(), mode, max_turns, sys_prompt.clone())?)
     } catch {
         std.os.Errno { .. } => Option.None
     }
@@ -421,7 +435,7 @@ fn tui_worker(
             }
             .NewSession => {
                 let fresh2: Option<hemo.core.LoopState> = try {
-                    Option.Some(tui_new_loop(cur_model.clone(), st.mode, max_turns)?)
+                    Option.Some(tui_new_loop(cur_model.clone(), st.mode, max_turns, sys_prompt.clone())?)
                 } catch {
                     std.os.Errno { .. } => Option.None
                 }
@@ -438,18 +452,32 @@ fn tui_worker(
     }
 }
 
-pub fn run_tui(model: str, base_url: str, base_url_set: bool, mode: hemo.core.PermissionMode, max_turns: u32) -> u8
+pub fn run_tui(model: str, model_set: bool, base_url: str, base_url_set: bool, mode: hemo.core.PermissionMode, max_turns: u32) -> u8
     needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let explicit = if base_url_set { base_url.clone() } else { "".clone() }
+    let cfg = load_config()
+    let cfg_theme = opt_field(match cfg { .Some(c) => c.theme.clone(), .None => Option.None })
+    let cfg_accent = opt_field(match cfg { .Some(c) => c.accent.clone(), .None => Option.None })
+    let cfg_model = opt_field(match cfg { .Some(c) => c.model.clone(), .None => Option.None })
+    let cfg_base = opt_field(match cfg { .Some(c) => c.base_url.clone(), .None => Option.None })
+    let env_theme = std.sys.Env.var("HEMO_THEME") ?? ""
+    let light = if env_theme.len() > 0u64 { env_theme == "light" } else { cfg_theme == "light" }
+    let eff_model = if model_set { model.clone() } else if cfg_model.len() > 0u64 { cfg_model } else if model.len() > 0u64 { model.clone() } else { DEFAULT_MODEL.clone() }
+    let explicit = if base_url_set {
+        base_url.clone()
+    } else if cfg_base.len() > 0u64 {
+        cfg_base
+    } else {
+        "".clone()
+    }
     let creds = resolve_creds(explicit)
     let eff_base = creds.base_url.clone()
     let eff_key = creds.key.clone()
-    let allow_local = eff_base.starts_with("http://127.0.0.1") || eff_base.starts_with("http://localhost") || eff_base.starts_with("http://[::1]")
-    let light = (std.sys.Env.var("HEMO_THEME") ?? "") == "light"
+    let allow_local = is_local_url(eff_base.clone())
     let cwd = std.sys.Env.var("PWD") ?? "."
     let env = tui_child_env()
     let adir = auth_dir()
     let apath = auth_path()
+    let sys_prompt = system_prompt()
     let has_auth = eff_key.len() > 0u64
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
@@ -457,12 +485,15 @@ pub fn run_tui(model: str, base_url: str, base_url_set: bool, mode: hemo.core.Pe
     let ui_ch = std.sync.Channel.new<hemo.tui.Msg>(256u64)
     let cmd_ch = std.sync.Channel.new<hemo.tui.WorkerCmd>(16u64)
     let config = tui.RunConfig { title: "hemo".clone(), tick_ms: 120u64 }
-    let state = hemo.tui.AppState.new(model.clone(), "…".clone(), hemo.tui.mode_to_u8(mode), light)
+    let state = hemo.tui.AppState.new(eff_model.clone(), "…".clone(), hemo.tui.mode_to_u8(mode), light)
     state.set_auth(has_auth, mask_key(eff_key.clone()))
+    if parse_hex_color(cfg_accent.clone()) is .Some(hx) {
+        state.set_accent(hx)
+    }
     let rt = tui.Runtime.new<hemo.tui.Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let code = scope {
         let task = fork {
-            tui_worker(cmd_ch, ui_ch, waker, eff_base.clone(), eff_key.clone(), model.clone(), max_turns, mode, allow_local, cwd.clone(), env.clone(), adir.clone(), apath.clone())
+            tui_worker(cmd_ch, ui_ch, waker, eff_base.clone(), eff_key.clone(), eff_model.clone(), max_turns, mode, allow_local, cwd.clone(), env.clone(), adir.clone(), apath.clone(), sys_prompt.clone())
         }
         let rc = tui.run(
             mut rt, mut state, config, wch, ui_ch,

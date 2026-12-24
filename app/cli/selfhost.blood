@@ -1,0 +1,265 @@
+namespace hemo.cli
+
+const SELF_BLOOD_VERSION: str = "0.0.22"
+
+pub struct StepOut {
+    pub ok: bool,
+    pub text: str,
+    pub timed_out: bool,
+}
+
+fn probe_executable(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(path.clone())
+    std.sys.arg(mut cmd, "--version".clone())
+    cmd.timeout_ns = 5_000_000_000u64
+    let ok: bool = try {
+        let o = std.sys.Process.run_status(cmd)?
+        match o.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+fn run_tool(program: str, args: Vec<str>, run_cwd: str, timeout_ms: u64) -> StepOut needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    for i in 0..args.len() {
+        if args.get_cloned(i) is .Some(a) {
+            std.sys.arg(mut cmd, a)
+        }
+    }
+    std.sys.in_dir(mut cmd, run_cwd.clone())
+    cmd.timeout_ns = timeout_ms * 1_000_000u64
+    let res: StepOut = try {
+        let o = std.sys.Process.run_status(cmd)?
+        let ok = match o.status {
+            .Code { code } => code == 0,
+            _ => false,
+        }
+        StepOut { ok: ok && !o.timed_out, text: clip("${o.stdout}${o.stderr}", 4000u64), timed_out: o.timed_out }
+    } catch {
+        std.sys.IoError { .. } => StepOut { ok: false, text: "no se pudo ejecutar ${program}".clone(), timed_out: false }
+    }
+    res
+}
+
+fn file_readable(path: str) -> bool needs { std.sys.Fs } {
+    let ok: bool = try {
+        std.sys.Fs.exists(path.clone())?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    ok
+}
+
+pub fn is_hemo_repo(dir: str) -> bool needs { std.sys.Fs } {
+    file_readable("${dir}/workspace.blood")
+}
+
+/// Locate the editable hemo source tree: HEMO_SRC, installed data dir, or the current directory.
+pub fn source_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HEMO_SRC") is .Some(v) {
+        if v.len() > 0u64 && is_hemo_repo(v.clone()) {
+            return v
+        }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(x) {
+        if x.len() > 0u64 {
+            let p = "${x}/hemo/src/repo"
+            if is_hemo_repo(p.clone()) {
+                return p
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h.len() > 0u64 {
+            let p = "${h}/.local/share/hemo/src/repo"
+            if is_hemo_repo(p.clone()) {
+                return p
+            }
+        }
+    }
+    let cwd = std.sys.Env.var("PWD") ?? ""
+    if cwd.len() > 0u64 && is_hemo_repo(cwd.clone()) {
+        return cwd
+    }
+    "".clone()
+}
+
+/// Locate the Blood toolchain: BLOOD_BIN, the install.sh data dir, or `blood` on PATH.
+pub fn find_blood() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("BLOOD_BIN") is .Some(v) {
+        if v.len() > 0u64 && probe_executable(v.clone()) {
+            return v
+        }
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(x) {
+        if x.len() > 0u64 {
+            let c1 = "${x}/hemo/blood-${SELF_BLOOD_VERSION}/blood"
+            if probe_executable(c1.clone()) {
+                return c1
+            }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h.len() > 0u64 {
+            let c2 = "${h}/.local/share/hemo/blood-${SELF_BLOOD_VERSION}/blood"
+            if probe_executable(c2.clone()) {
+                return c2
+            }
+        }
+    }
+    if probe_executable("blood".clone()) {
+        return "blood".clone()
+    }
+    "".clone()
+}
+
+fn parent_dir(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            if i == 0u64 {
+                return "/".clone()
+            }
+            return path[0..i].clone()
+        }
+    }
+    ".".clone()
+}
+
+fn default_out(src: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h.len() > 0u64 {
+            let cand = "${h}/.local/bin/hemo"
+            if file_readable(cand.clone()) {
+                return cand
+            }
+        }
+    }
+    "${src}/target/hemo"
+}
+
+/// Self-build: check + tests + release build, then atomically swap the binary (keeps `.prev`).
+pub fn cmd_build(args: Vec<str>) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let src_opt = ""
+    let out_opt = ""
+    let blood_opt = ""
+    let fast = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args.get(i) ?? ""
+        if a == "--src" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    src_opt = v
+                    i += 2u64
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --src")
+                    return 2u8
+                }
+            }
+        } else if a == "--out" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    out_opt = v
+                    i += 2u64
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --out")
+                    return 2u8
+                }
+            }
+        } else if a == "--blood" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    blood_opt = v
+                    i += 2u64
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --blood")
+                    return 2u8
+                }
+            }
+        } else if a == "--fast" {
+            fast = true
+            i += 1u64
+        } else {
+            std.sys.Stdio.eprintln("hemo: opción desconocida para build: $a")
+            return 2u8
+        }
+    }
+    let src = if src_opt.len() > 0u64 { src_opt } else { source_dir() }
+    if src.len() == 0u64 || !is_hemo_repo(src.clone()) {
+        std.sys.Stdio.eprintln("hemo build: no encuentro el código fuente de hemo (usa --src DIR o HEMO_SRC)")
+        return 2u8
+    }
+    let blood = if blood_opt.len() > 0u64 { blood_opt } else { find_blood() }
+    if blood.len() == 0u64 {
+        std.sys.Stdio.eprintln("hemo build: no encuentro blood ${SELF_BLOOD_VERSION} (define BLOOD_BIN o reinstala con install.sh)")
+        return 2u8
+    }
+    let out = if out_opt.len() > 0u64 { out_opt } else { default_out(src.clone()) }
+    let t0 = std.perf.now_ns()
+    if !fast {
+        std.sys.Stdio.eprintln("→ blood check")
+        let chk = run_tool(blood.clone(), ["check".clone()], src.clone(), 180_000u64)
+        if !chk.ok {
+            std.sys.Stdio.eprintln("✗ blood check falló:\n${chk.text}")
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("→ blood test")
+        let tst = run_tool(blood.clone(), ["test".clone()], src.clone(), 240_000u64)
+        if !tst.ok {
+            std.sys.Stdio.eprintln("✗ blood test falló:\n${tst.text}")
+            return 1u8
+        }
+    }
+    let outdir = parent_dir(out.clone())
+    let _ = try {
+        std.os.mkdir_all(outdir.clone())?
+        true
+    } catch {
+        std.os.Errno { .. } => true
+    }
+    let tmp = "${out}.new"
+    std.os.unlink_quiet(tmp.clone())
+    std.sys.Stdio.eprintln("→ blood build --release (≈30–60 s)")
+    let rb = run_tool(
+        blood.clone(),
+        ["build".clone(), "--release".clone(), "hemo.cli.main".clone(), "-o".clone(), tmp.clone()],
+        src.clone(),
+        600_000u64,
+    )
+    if !rb.ok {
+        std.sys.Stdio.eprintln("✗ build falló:\n${rb.text}")
+        return 1u8
+    }
+    let prev = "${out}.prev"
+    let _ = try {
+        std.os.rename(out.clone(), prev.clone())?
+        true
+    } catch {
+        std.os.Errno { .. } => true
+    }
+    let swapped: bool = try {
+        std.os.rename(tmp.clone(), out.clone())?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !swapped {
+        std.sys.Stdio.eprintln("✗ no se pudo reemplazar ${out} (¿permisos?)")
+        return 1u8
+    }
+    let secs = (std.perf.now_ns() - t0) / 1_000_000_000u64
+    emit("✓ hemo reconstruido → ${out}\n  backup anterior: ${prev}\n  ${secs}s · reinicia la TUI para ver los cambios (rollback: mueve .prev sobre el binario)\n")
+    0u8
+}

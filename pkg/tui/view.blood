@@ -16,7 +16,7 @@ struct Palette {
     border: tui.Color,
 }
 
-fn palette(light: bool) -> Palette {
+fn palette(light: bool, accent: Option<u32>) -> Palette {
     if light {
         Palette {
             bg: tui.Color.hex(0xf8f7f4),
@@ -27,7 +27,7 @@ fn palette(light: bool) -> Palette {
             text: tui.Color.hex(0x1b1d22),
             quiet: tui.Color.hex(0x5c6069),
             faint: tui.Color.hex(0x858a94),
-            accent: tui.Color.hex(0xc2413b),
+            accent: if accent is .Some(h) { tui.Color.hex(h) } else { tui.Color.hex(0xc2413b) },
             ok: tui.Color.hex(0x2e7d4b),
             warn: tui.Color.hex(0x9a6700),
             err: tui.Color.hex(0xc62828),
@@ -43,7 +43,7 @@ fn palette(light: bool) -> Palette {
             text: tui.Color.hex(0xe6e7ea),
             quiet: tui.Color.hex(0x8b909a),
             faint: tui.Color.hex(0x5a606c),
-            accent: tui.Color.hex(0xe06c65),
+            accent: if accent is .Some(h) { tui.Color.hex(h) } else { tui.Color.hex(0xe06c65) },
             ok: tui.Color.hex(0x6ec08a),
             warn: tui.Color.hex(0xd9a85f),
             err: tui.Color.hex(0xf07178),
@@ -93,6 +93,8 @@ fn draw_welcome(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
             v.text("comandos", foreground: pal.faint)
             v.text("/login", foreground: pal.quiet, bold: true)
             v.text("cuenta", foreground: pal.faint)
+            v.text("hemo build", foreground: pal.quiet, bold: true)
+            v.text("reconstruye", foreground: pal.faint)
         }
         if !s.auth_present {
             v.text(s.auth_message, foreground: pal.warn, wrap: true, width: .Fill)
@@ -398,7 +400,7 @@ fn draw_overlays(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
 }
 
 pub fn draw(mut s: AppState, mut v: tui.View<Msg>) {
-    let pal = palette(s.light)
+    let pal = palette(s.light, s.accent_hex)
     let w16 = v.width()
     let r16 = v.height()
     let rows = r16.to_u64()

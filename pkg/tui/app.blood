@@ -105,6 +105,7 @@ pub struct AppState {
     pub login_input: tui.TextInputState,
     pub login_error: str,
     pub first_session: bool,
+    pub accent_hex: Option<u32>,
 }
 
 pub fn AppState.new(move model: str, move short_id: str, mode: u8, light: bool) -> AppState {
@@ -141,9 +142,15 @@ pub fn AppState.new(move model: str, move short_id: str, mode: u8, light: bool) 
         login_input: tui.TextInputState.single_line(),
         login_error: "",
         first_session: true,
+        accent_hex: Option.None,
     }
     st.list.set_follow_tail(true, 16i64)
     st
+}
+
+/// Optional accent color override from ~/.config/hemo/config.json.
+pub fn AppState.set_accent(mut s: AppState, hex: u32) {
+    s.accent_hex = Option.Some(hex)
 }
 
 /// Host-provided auth state: whether a credential is available and its masked tail.

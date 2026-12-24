@@ -1,0 +1,92 @@
+namespace hemo.cli
+
+@derive(std.Json, std.Show)
+pub struct ConfigFile {
+    pub theme: Option<str>,
+    pub accent: Option<str>,
+    pub model: Option<str>,
+    pub base_url: Option<str>,
+}
+
+pub fn config_path() -> str needs { std.sys.Env } {
+    "${config_base()}/hemo/config.json"
+}
+
+/// Optional user config (~/.config/hemo/config.json): theme, accent, model, base_url.
+pub fn load_config() -> Option<ConfigFile> needs { std.sys.Env, std.sys.Fs } {
+    let loaded: Option<str> = try {
+        let bytes = std.sys.Fs.read_regular_bounded(config_path(), 8192u64)?
+        Option.Some(bytes.to_str() ?? "")
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    match loaded {
+        .Some(text) => try {
+            Option.Some(std.json.decode<ConfigFile>(text)?)
+        } catch {
+            std.json.Bad { .. } => Option.None
+        }
+        .None => Option.None,
+    }
+}
+
+pub fn parse_hex_color(s: str) -> Option<u32> {
+    let t = s.trim()
+    let body = if t.starts_with("#") {
+        let n = t.len()
+        t[1u64..n].clone()
+    } else {
+        t.clone()
+    }
+    if body.len() != 6u64 {
+        return Option.None
+    }
+    let v = try {
+        std.num.parse_u64_radix(body, 16u8)?
+    } catch {
+        std.Malformed { .. } => return Option.None,
+        std.Overflow { .. } => return Option.None,
+    }
+    if v > 16_777_215u64 {
+        return Option.None
+    }
+    Option.Some(v.to_u32())
+}
+
+fn opt_field(v: Option<str>) -> str {
+    match v {
+        .Some(s) => s.clone(),
+        .None => "".clone(),
+    }
+}
+
+pub fn cmd_config() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path = config_path()
+    match load_config() {
+        .Some(c) => {
+            let theme = opt_field(c.theme.clone())
+            let accent = opt_field(c.accent.clone())
+            let model = opt_field(c.model.clone())
+            let base = opt_field(c.base_url.clone())
+            emit("config:    ${path}\ntheme:     ${theme}\naccent:    ${accent}\nmodel:     ${model}\nbase_url:  ${base}\n")
+        }
+        .None => {
+            emit("config:    ${path} (no existe; es opcional)\nplantilla:\n{\"theme\":\"dark\",\"accent\":\"#e06c65\",\"model\":\"deepseek-v4.1-flash\"}\n")
+        }
+    }
+    0u8
+}
+
+test "hex colors parse and reject garbage" {
+    assert parse_hex_color("#e06c65") is .Some(h) && h == 0xe06c65u32
+    assert parse_hex_color("3A7BD5") is .Some(h2) && h2 == 0x3a7bd5u32
+    assert parse_hex_color("#12345") is .None
+    assert parse_hex_color("#zzzzzz") is .None
+}
+
+test "config json decodes optional fields" {
+    let c = std.json.decode<ConfigFile>("{\"theme\":\"light\",\"accent\":\"#c2413b\"}") ?? fail std.NotFound {}
+    assert opt_field(c.theme) == "light"
+    assert opt_field(c.accent) == "#c2413b"
+    assert c.model is .None
+}

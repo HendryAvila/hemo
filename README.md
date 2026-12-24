@@ -76,6 +76,8 @@ hemo login                                  # conecta tu cuenta de OpenCode Go (
 hemo                                        # TUI de pantalla completa
 hemo auth status                            # de dónde sale la credencial: env | archivo | ninguna
 hemo logout                                 # borra la credencial guardada
+hemo build                                  # reconstruye hemo desde su código (check+tests+build, backup .prev)
+hemo config                                 # muestra ~/.config/hemo/config.json (tema, acento, modelo)
 
 hemo tui --autonomous                       # TUI con todo aprobado (control total)
 hemo tui --read-only                        # TUI solo lectura
@@ -114,6 +116,18 @@ Para un modelo local (Ollama, vLLM) usa `--base-url http://127.0.0.1:11434/v1` (
 | `read-only` | automático | denegado |
 | `autonomous` | automático | aprobado sin preguntar |
 
+## Hackeá tu hemo (base maleable)
+
+- **Sin recompilar**: `~/.config/hemo/config.json` define `theme`, `accent` (hex), `model` y
+  `base_url`; `HEMO_THEME` y los flags pisan la config.
+- **hemo edita y reconstruye hemo**, TUI incluida: el agente conoce su checkout (va en el prompt de
+  sistema) y usa `read`/`write`/`edit`/`bash`; `hemo build` hace `blood check` → `blood test` →
+  `blood build --release` y cambia el binario de forma atómica dejando `hemo.prev` para rollback
+  (~10–60 s). Reiniciá la TUI para ver los cambios.
+- Las dependencias de Blood viven en `vendor/`, así que reconstruir no necesita red ni `git`.
+- Hoja de ruta de extensión (plugins declarativos TOML/MD, paquetes Blood, MCP): ver
+  [`docs/EXTENDING.md`](docs/EXTENDING.md).
+
 ## Arquitectura
 
 ```
@@ -145,6 +159,7 @@ pkg/stdtools  hemo.stdtools  tools nativas: read, write, edit, bash (replay poli
 - [x] Fase 4a — TUI de pantalla completa
 - [x] Fase 4b — rediseño visual (paleta, columna de 92, mini-markdown, tools legibles) + `/login` con auth.json 0600
 - [ ] Fase 3 — durabilidad JSONL: sesiones persistentes, `resume` tras crash, `fork`, compaction
+- [x] Auto-modificación: `hemo build` (check+tests+build atómico con backup) + `config.json`
 - [ ] Plugins nivel 1 (TOML/Markdown declarativos: secciones, command tools, hooks)
 - [ ] Plugins nivel 2 (cliente MCP stdio)
 - [ ] Extensión del protocolo: tool calls múltiples en paralelo, `glob`/`grep`
