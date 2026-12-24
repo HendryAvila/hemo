@@ -1,6 +1,6 @@
 namespace hemo.cli
 
-const VERSION: str = "0.6.0"
+const VERSION: str = "0.7.0"
 const DEFAULT_BASE_URL: str = "https://opencode.ai/zen/go/v1"
 const DEFAULT_MODEL: str = "deepseek-v4.1-flash"
 const DEFAULT_MAX_TURNS: u32 = 16
@@ -12,7 +12,7 @@ pub struct Exit {
 }
 
 fn usage() -> str {
-    "hemo 0.6.0 — harness agéntico mínimo\nuso:\n  hemo                       abre la TUI\n  hemo login                 conecta tu cuenta de OpenCode Go (guarda ~/.config/hemo/auth.json)\n  hemo logout                borra la credencial guardada\n  hemo auth status           muestra la fuente de la credencial (env | archivo | ninguna)\n  hemo tui [opciones]        TUI con --model, --base-url, --max-turns, --autonomous, --read-only\n  hemo build [--src DIR] [--out PATH] [--fast]   reconstruye hemo (check+tests+build, backup .prev)\n  hemo config                muestra ~/.config/hemo/config.json (tema, acento, modelo, base_url)\n  hemo run -p \"<prompt>\"     modo headless (--format text|jsonl)\n  hemo --version | --help\nopciones:\n  --model M            modelo (def. deepseek-v4.1-flash)\n  --format text|jsonl  salida de run (def. text)\n  --base-url URL       endpoint OpenAI-compatible (def. OpenCode Go)\n  --max-turns N        vueltas máximas del loop (def. 16)\n  --autonomous         modo autónomo: todo aprobado sin preguntar (control total)\n  --read-only          solo herramientas de lectura\n  HEMO_THEME=light     tema claro en la TUI\nherramientas: read, write, edit, bash\ncredencial: --base-url > OPENCODE_GO_API_KEY > ~/.config/hemo/auth.json\n"
+    "hemo 0.7.0 — harness agéntico mínimo\nuso:\n  hemo                       abre la TUI\n  hemo login                 conecta tu cuenta de OpenCode Go (guarda ~/.config/hemo/auth.json)\n  hemo logout                borra la credencial guardada\n  hemo auth status           muestra la fuente de la credencial (env | archivo | ninguna)\n  hemo tui [opciones]        TUI con --model, --base-url, --max-turns, --autonomous, --read-only\n  hemo build [--src DIR] [--out PATH] [--fast]   reconstruye hemo (check+tests+build, backup .prev)\n  hemo config                muestra ~/.config/hemo/config.json (tema, acento, modelo, base_url)\n  hemo run -p \"<prompt>\"     modo headless (--format text|jsonl)\n  hemo --version | --help\nopciones:\n  --model M            modelo (def. deepseek-v4.1-flash)\n  --format text|jsonl  salida de run (def. text)\n  --base-url URL       endpoint OpenAI-compatible (def. OpenCode Go)\n  --max-turns N        vueltas máximas del loop (def. 16)\n  --autonomous         modo autónomo: todo aprobado sin preguntar (control total)\n  --read-only          solo herramientas de lectura\n  HEMO_THEME=light     tema claro en la TUI\nherramientas: read, write, edit, bash\ncredencial: --base-url > OPENCODE_GO_API_KEY > ~/.config/hemo/auth.json\n"
 }
 
 fn die(code: u8) needs { std.os.Libc } {
