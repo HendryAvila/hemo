@@ -14,6 +14,10 @@ pub enum WorkerCmd {
     NewSession,
     Abort,
     Shutdown,
+    SetModel { model: str },
+    SetEffort { effort: str },
+    SetThinking { enabled: bool },
+    ListModels,
 }
 
 pub enum Msg {
@@ -30,6 +34,7 @@ pub enum Msg {
     AuthSaved { last4: str },
     AuthError { message: str },
     AuthLoggedOut,
+    ModelsLoaded { ok: bool, data: str, message: str },
     ApproveYes,
     ApproveNo,
     ToggleTool { idx: u64 },
@@ -43,6 +48,7 @@ pub enum OverlayKind {
     Help,
     Login,
     PluginView,
+    ModelPicker,
 }
 
 pub struct PluginCmdInfo {
@@ -126,6 +132,12 @@ pub struct AppState {
     pub view_text: str,
     pub view_scroll: i64,
     pub view_is_error: bool,
+    pub effort: str,
+    pub thinking: bool,
+    pub models_data: str,
+    pub models_loading: bool,
+    pub models_error: str,
+    pub picker_sel: u64,
 }
 
 pub fn AppState.new(move model: str, move short_id: str, mode: u8, light: bool) -> AppState {
@@ -169,6 +181,12 @@ pub fn AppState.new(move model: str, move short_id: str, mode: u8, light: bool) 
         view_text: "",
         view_scroll: 0i64,
         view_is_error: false,
+        effort: "",
+        thinking: true,
+        models_data: "",
+        models_loading: false,
+        models_error: "",
+        picker_sel: 0u64,
     }
     st.list.set_follow_tail(true, 16i64)
     st
@@ -192,6 +210,11 @@ pub fn AppState.set_accent(mut s: AppState, hex: u32) {
 }
 
 /// Host-provided auth state: whether a credential is available and its masked tail.
+pub fn AppState.set_gen(mut s: AppState, move effort: str, thinking: bool) {
+    s.effort = effort
+    s.thinking = thinking
+}
+
 pub fn AppState.set_auth(mut s: AppState, present: bool, last4: str) {
     s.auth_present = present
     s.auth_last4 = last4.clone()
@@ -423,11 +446,7 @@ pub fn measure_block(b: Block, inner_w: u64) -> i64 {
             let base = if n == 0u64 { 1u64 } else { n }
             base + 1u64
         }
-        .Reasoning => if b.expanded {
-            1u64 + wrapped_lines(b.text, w2) + 2u64
-        } else {
-            2u64
-        },
+        .Reasoning => 1u64 + wrapped_lines(b.text, w2) + 2u64,
         .Tool => if b.expanded {
             1u64 + wrapped_lines(b.meta, w2) + wrapped_lines(b.text, w2) + 1u64
         } else {
@@ -520,7 +539,7 @@ fn toggle_expanded(mut s: AppState, idx: u64) {
         return
     }
     let k = s.blocks[idx].kind
-    if k != .Tool && k != .Reasoning {
+    if k != .Tool {
         return
     }
     s.blocks[idx].expanded = !s.blocks[idx].expanded
@@ -569,6 +588,7 @@ pub fn palette_title(id: u64) -> str {
         6u64 => "/quit".clone(),
         7u64 => "/login".clone(),
         8u64 => "/logout".clone(),
+        9u64 => "/model".clone(),
         _ => "".clone(),
     }
 }
@@ -583,13 +603,14 @@ pub fn palette_hint(id: u64) -> str {
         6u64 => "salir de hemo".clone(),
         7u64 => "conectar tu cuenta de OpenCode Go".clone(),
         8u64 => "cerrar sesión de la cuenta".clone(),
+        9u64 => "elegir modelo, esfuerzo y thinking".clone(),
         _ => "".clone(),
     }
 }
 
 pub fn palette_entries(s: AppState) -> Vec<PaletteEntry> {
     let out: Vec<PaletteEntry> = []
-    for id in 1u32..=8u32 {
+    for id in 1u32..=9u32 {
         out.push(PaletteEntry { id: id, title: palette_title(id.to_u64()), hint: palette_hint(id.to_u64()) })
     }
     for i in 0..s.plugin_cmds.len() {
@@ -660,8 +681,253 @@ fn run_palette_cmd(mut s: AppState, id: u64) -> tui.Action {
             s.toast_kind = 0u8
             .Redraw
         }
+        9u64 => {
+            s.overlay = .ModelPicker
+            s.picker_sel = 0u64
+            s.models_error = ""
+            if s.models_data.len() == 0u64 && !s.models_loading {
+                s.models_loading = true
+                s.outbox.push(WorkerCmd.ListModels)
+            }
+            .Redraw
+        }
         _ => .Redraw,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Model / effort / thinking picker
+// ---------------------------------------------------------------------------
+
+pub struct ModelPick {
+    pub id: str,
+    pub name: str,
+    pub efforts: str,
+    pub toggle: bool,
+}
+
+pub struct PickerItem {
+    pub kind: u8,    // 0 header, 1 modelo, 2 esfuerzo, 3 thinking, 9 info (no seleccionable)
+    pub text: str,
+    pub hint: str,
+    pub value: str,
+    pub current: bool,
+}
+
+fn split_csv(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = std.text.split(s, ",")
+    for i in 0..parts.len() {
+        let p = parts.get_cloned(i) ?? ""
+        if p.len() > 0u64 {
+            out.push(p)
+        }
+    }
+    out
+}
+
+pub fn parse_models_data(data: str) -> Vec<ModelPick> {
+    let out: Vec<ModelPick> = []
+    let lines = std.text.lines(data)
+    for i in 0..lines.len() {
+        let line = lines.get_cloned(i) ?? ""
+        if line.len() > 0u64 {
+            let parts = std.text.split(line.clone(), "|")
+            if parts.len() >= 4u64 {
+                let id = parts.get_cloned(0u64) ?? ""
+                if id.len() > 0u64 {
+                    let name = parts.get_cloned(1u64) ?? ""
+                    out.push(ModelPick {
+                        id: id.clone(),
+                        name: if name.len() > 0u64 { name } else { id.clone() },
+                        efforts: parts.get_cloned(2u64) ?? "",
+                        toggle: (parts.get_cloned(3u64) ?? "") == "1",
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn picker_items(s: AppState) -> Vec<PickerItem> {
+    let out: Vec<PickerItem> = []
+    out.push(PickerItem { kind: 0u8, text: "MODELOS", hint: "", value: "", current: false })
+    let picks = parse_models_data(s.models_data.clone())
+    let efforts = ""
+    for i in 0..picks.len() {
+        let p = picks.get_cloned(i) ?? ModelPick { id: "", name: "", efforts: "", toggle: false }
+        out.push(PickerItem { kind: 1u8, text: p.id.clone(), hint: p.name.clone(), value: p.id.clone(), current: p.id == s.model })
+        if p.id == s.model {
+            efforts = p.efforts.clone()
+        }
+    }
+    out.push(PickerItem { kind: 0u8, text: "ESFUERZO", hint: "", value: "", current: false })
+    if efforts.len() == 0u64 {
+        out.push(PickerItem { kind: 9u8, text: "sin opciones de esfuerzo para este modelo".clone(), hint: "", value: "", current: false })
+    } else {
+        out.push(PickerItem {
+            kind: 2u8, text: "auto".clone(), hint: "lo decide el proveedor".clone(), value: "",
+            current: s.effort.len() == 0u64,
+        })
+        let es = split_csv(efforts)
+        for i in 0..es.len() {
+            let e = es.get_cloned(i) ?? ""
+            if e.len() > 0u64 {
+                out.push(PickerItem { kind: 2u8, text: e.clone(), hint: "".clone(), value: e.clone(), current: e == s.effort })
+            }
+        }
+    }
+    out.push(PickerItem { kind: 0u8, text: "THINKING", hint: "", value: "", current: false })
+    out.push(PickerItem {
+        kind: 3u8, text: "activado".clone(), hint: "el modelo razona antes de responder".clone(), value: "on".clone(),
+        current: s.thinking,
+    })
+    out.push(PickerItem {
+        kind: 3u8, text: "desactivado".clone(), hint: "respuestas directas, sin razonamiento".clone(), value: "off".clone(),
+        current: !s.thinking,
+    })
+    out
+}
+
+fn picker_selectable(kind: u8) -> bool {
+    kind == 1u8 || kind == 2u8 || kind == 3u8
+}
+
+fn picker_move(mut s: AppState, dir: i64) {
+    let items = picker_items(s)
+    let n = items.len()
+    if n == 0u64 {
+        return
+    }
+    let idx = if s.picker_sel >= n { 0u64 } else { s.picker_sel }
+    let scanned: u64 = 0u64
+    while scanned < n {
+        if dir < 0i64 {
+            idx = if idx == 0u64 { n - 1u64 } else { idx - 1u64 }
+        } else {
+            idx = if idx + 1u64 >= n { 0u64 } else { idx + 1u64 }
+        }
+        let k = match items.get_cloned(idx) {
+            .Some(it) => it.kind,
+            .None => 0u8,
+        }
+        if picker_selectable(k) {
+            s.picker_sel = idx
+            return
+        }
+        scanned += 1u64
+    }
+}
+
+fn picker_jump(mut s: AppState, dir: i64) {
+    let items = picker_items(s)
+    let n = items.len()
+    if n == 0u64 {
+        return
+    }
+    let idx = if s.picker_sel >= n { 0u64 } else { s.picker_sel }
+    let cur_kind = match items.get_cloned(idx) {
+        .Some(it) => it.kind,
+        .None => 0u8,
+    }
+    let scanned: u64 = 0u64
+    while scanned < n {
+        if dir < 0i64 {
+            idx = if idx == 0u64 { n - 1u64 } else { idx - 1u64 }
+        } else {
+            idx = if idx + 1u64 >= n { 0u64 } else { idx + 1u64 }
+        }
+        let k = match items.get_cloned(idx) {
+            .Some(it) => it.kind,
+            .None => 0u8,
+        }
+        if picker_selectable(k) && k != cur_kind {
+            s.picker_sel = idx
+            return
+        }
+        scanned += 1u64
+    }
+}
+
+fn picker_apply(mut s: AppState) {
+    let items = picker_items(s)
+    if s.picker_sel >= items.len() {
+        return
+    }
+    let it = items.get_cloned(s.picker_sel) ?? PickerItem { kind: 0u8, text: "", hint: "", value: "", current: false }
+    if it.kind == 1u8 {
+        s.model = it.value.clone()
+        s.effort = ""
+        s.outbox.push(WorkerCmd.SetModel { model: it.value.clone() })
+        s.toast = "modelo: ${it.value}".clone()
+        s.toast_kind = 1u8
+    } else if it.kind == 2u8 {
+        s.effort = it.value.clone()
+        s.outbox.push(WorkerCmd.SetEffort { effort: it.value.clone() })
+        s.toast = if it.value.len() > 0u64 { "esfuerzo: ${it.value}" } else { "esfuerzo: auto".clone() }.clone()
+        s.toast_kind = 1u8
+    } else if it.kind == 3u8 {
+        s.thinking = it.value == "on"
+        s.outbox.push(WorkerCmd.SetThinking { enabled: s.thinking })
+        s.toast = if s.thinking { "thinking activado".clone() } else { "thinking desactivado".clone() }.clone()
+        s.toast_kind = 1u8
+    }
+}
+
+fn picker_key(mut s: AppState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
+        || tui.matches_chord(tui.chord('q', 0), ev) {
+        s.overlay = .Closed
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord('r', 0), ev) {
+        s.models_loading = true
+        s.models_error = ""
+        s.outbox.push(WorkerCmd.ListModels)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_RIGHT, 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, 0), ev) {
+        picker_jump(mut s, 1i64)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_LEFT, 0), ev)
+        || tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+        picker_jump(mut s, -1i64)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_UP, 0), ev) || tui.matches_chord(tui.chord('k', 0), ev) {
+        picker_move(mut s, -1i64)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_DOWN, 0), ev) || tui.matches_chord(tui.chord('j', 0), ev) {
+        picker_move(mut s, 1i64)
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_UP, 0), ev) {
+        for _ in 0..5 {
+            picker_move(mut s, -1i64)
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_PAGE_DOWN, 0), ev) {
+        for _ in 0..5 {
+            picker_move(mut s, 1i64)
+        }
+        return .Redraw
+    }
+    if tui.matches_chord(tui.chord(terminal.KEY_ENTER, 0), ev) {
+        if s.models_data.len() == 0u64 && !s.models_loading {
+            s.models_loading = true
+            s.models_error = ""
+            s.outbox.push(WorkerCmd.ListModels)
+        } else {
+            picker_apply(mut s)
+        }
+        return .Redraw
+    }
+    .None
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +1072,18 @@ pub fn update(mut s: AppState, move msg: Msg) -> tui.Action {
             s.login_error = message
             s.toast = "no se pudo conectar la cuenta".clone()
             s.toast_kind = 3u8
+            .Redraw
+        }
+        .ModelsLoaded { ok, data, message } => {
+            s.models_loading = false
+            if ok {
+                s.models_data = data
+                s.models_error = ""
+            } else {
+                s.models_data = ""
+                s.models_error = message
+            }
+            s.picker_sel = 0u64
             .Redraw
         }
         .AuthLoggedOut => {
@@ -1027,7 +1305,7 @@ pub fn on_event(mut s: AppState, ev: terminal.Event, raw: [u8]) -> tui.Action {
             s.palette_sel = 0u64
             return .Redraw
         }
-        if s.overlay is .Help {
+        if s.overlay is .Help || s.overlay is .ModelPicker {
             return .None
         }
         let txt = paste_bytes(raw, span)
@@ -1068,6 +1346,9 @@ pub fn on_event(mut s: AppState, ev: terminal.Event, raw: [u8]) -> tui.Action {
     if s.overlay is .Palette {
         return palette_key(mut s, ev)
     }
+    if s.overlay is .ModelPicker {
+        return picker_key(mut s, ev)
+    }
     if s.overlay is .Help {
         if tui.matches_chord(tui.chord(terminal.KEY_ESCAPE, 0), ev)
             || tui.matches_chord(tui.chord('q', 0), ev)
@@ -1098,7 +1379,7 @@ pub fn on_event(mut s: AppState, ev: terminal.Event, raw: [u8]) -> tui.Action {
         while i > 0u64 {
             i -= 1u64
             let k = s.blocks[i].kind
-            if k == .Tool || k == .Reasoning {
+            if k == .Tool {
                 toggle_expanded(mut s, i)
                 break ()
             }
@@ -1198,8 +1479,15 @@ test "streaming deltas build reasoning and assistant blocks and follow the tail"
     let app2 = tui.TestApp.new<Msg>(80u16, 24u16)
     app2.draw { mut v => draw(mut s, mut v) }
     assert app2.contains("hola")
-    assert app2.contains("razonamiento")
+    assert app2.contains("pensando")
+    assert app2.contains("pienso más")
     assert app2.contains("Hola mundo")
+    update(mut s, Msg.TurnEnded { turn: 1u32, reason_code: 0u8, denied: 0u32, prompt_tokens: 1u64, completion_tokens: 1u64, total_tokens: 2u64 })
+    assert !s.blocks[1].streaming
+    let app3 = tui.TestApp.new<Msg>(80u16, 24u16)
+    app3.draw { mut v => draw(mut s, mut v) }
+    assert app3.contains("razonamiento")
+    assert app3.contains("pienso más")
 }
 
 test "tool start/end updates the same block and keeps collapsed height" {
@@ -1389,7 +1677,7 @@ test "plugin command appears in the palette and yields a pending command" {
     let s = AppState.new("m", "sid", 0u8, false)
     s.set_plugin_cmds([PluginCmdInfo { id: 100u32, name: "/diff".clone(), hint: "ver cambios del repo".clone() }])
     let entries = palette_entries(s)
-    assert entries.len() == 9
+    assert entries.len() == 10
     let hits = palette_hits(s, "/diff".clone())
     assert hits.len() == 1 && hits[0] == 100u32
     let ev_p = terminal.Event.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }
@@ -1417,4 +1705,62 @@ test "plugin view overlay renders output and closes on Esc" {
     let ev_esc = terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS }
     let _ = on_event(mut s, ev_esc, b"")
     assert s.overlay is .Closed
+}
+
+test "model picker lists models with effort and thinking and applies choices" {
+    let s = AppState.new("deepseek-v4.1-flash", "sid", 0u8, false)
+    update(mut s, Msg.ModelsLoaded {
+        ok: true,
+        data: "deepseek-v4.1-flash|DeepSeek V4.1 Flash|low,high,max|0\nglm-5.3|GLM-5.3|low,high|0".clone(),
+        message: "".clone(),
+    })
+    let items = picker_items(s)
+    // MODELOS + 2 modelos + ESFUERZO + auto + 3 esfuerzos + THINKING + 2
+    assert items.len() == 11
+    let _ = run_palette_cmd(mut s, 9u64)
+    assert s.overlay is .ModelPicker
+    let app = tui.TestApp.new<Msg>(100u16, 32u16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Modelo · esfuerzo · thinking")
+    assert app.contains("glm-5.3")
+    assert app.contains("ESFUERZO")
+    // header MODELOS -> flash -> glm
+    picker_move(mut s, 1i64)
+    assert s.picker_sel == 1u64
+    picker_move(mut s, 1i64)
+    assert s.picker_sel == 2u64
+    picker_apply(mut s)
+    assert s.model == "glm-5.3"
+    assert s.effort == ""
+    // jump to the ESFUERZO section -> lands on "auto"
+    picker_jump(mut s, 1i64)
+    assert s.picker_sel == 4u64
+    picker_move(mut s, 1i64)
+    assert s.picker_sel == 5u64
+    picker_apply(mut s)
+    assert s.effort == "low"
+    // jump to THINKING -> activado, then move to desactivado
+    picker_jump(mut s, 1i64)
+    assert s.picker_sel == 8u64
+    picker_move(mut s, 1i64)
+    assert s.picker_sel == 9u64
+    picker_apply(mut s)
+    assert !s.thinking
+    assert s.outbox.len() == 3u64
+    // jump right from THINKING wraps to the first model
+    picker_jump(mut s, 1i64)
+    assert s.picker_sel == 1u64
+    // Esc closes
+    let _ = picker_key(mut s, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert s.overlay is .Closed
+}
+
+test "bar shows effort and thinking state" {
+    let s = AppState.new("glm-5.3", "sid", 0u8, false)
+    s.set_gen("high".clone(), false)
+    let app = tui.TestApp.new<Msg>(100u16, 24u16)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("glm-5.3")
+    assert app.contains("high")
+    assert app.contains("sin thinking")
 }

@@ -11,7 +11,7 @@
 </head>
 <body>
 <header class="topbar">
-  <a class="brand" href="index.html"><span class="mark">›</span> hemo <span class="ver">v0.7.0</span></a>
+  <a class="brand" href="index.html"><span class="mark">›</span> hemo <span class="ver">v0.8.0</span></a>
   <nav class="topnav">
     <a href="index.html">Inicio</a>
     <a href="arquitectura.html" class="active">Arquitectura</a>
@@ -208,6 +208,7 @@ enum Phase { NeedModel, Streaming, NeedTool, AwaitApproval, Done, Failed }</code
       <li><code>feed_model_end()</code> commitea el mensaje del asistente: con tool calls pasa a <code>NeedTool</code>; sin ellas, <code>Done</code> y aplica los <code>steer</code> pendientes.</li>
       <li><code>feed_approval(ok)</code> acepta o deniega la tool pendiente; <code>feed_tool_result(call_id, result)</code> avanza el índice y vuelve a <code>NeedModel</code> al terminar la tanda.</li>
       <li><code>submit(text)</code> inicia una petición nueva desde reposo (reinicia <code>turn</code> y limpia estado residual). <code>steer(text)</code> encola una inyección para el cierre del turno; <code>abort()</code> conserva el texto parcial y descarta tools pendientes.</li>
+      <li><strong>Sin límite de vueltas:</strong> <code>max_turns = 0</code> (el valor por defecto) significa ilimitado; <code>--max-turns N</code> solo aplica si se pide explícitamente un tope.</li>
     </ul>
     <h3>Permisos</h3>
     <p><code>decide(mode, replay)</code> resuelve en orden: <code>deny</code> gana siempre, luego <code>allow</code>, luego el modo. <code>ReadOnly</code> deniega <code>UnsafeOnce</code>; <code>Ask</code> pide aprobación para <code>UnsafeOnce</code> y auto-aprueba <code>Safe</code>; <code>Autonomous</code> aprueba todo. En el host, <code>Ask</code> falla cerrado si no hay forma de preguntar.</p>
@@ -270,7 +271,7 @@ enum Phase { NeedModel, Streaming, NeedTool, AwaitApproval, Done, Failed }</code
     <h3>Render</h3>
     <p>El transcript usa <code>VList</code> (alturas medidas por bloque con <code>ui.tokens.wrap_break</code>) y pinta solo el rango visible (<code>visible_range</code> + spacers). La columna de lectura se centra y se limita a 92 celdas en pantallas anchas. Bloques: usuario (<code>›</code> sobre panel <code>sel</code>), asistente (markdown ligero: los fences <code>```</code> se pintan como panel con borde izquierdo y se quitan backticks y <code>**</code>), razonamiento colapsado (<code>▸ razonamiento · Nc</code>), tool en una línea con resumen humano y duración, y error con borde rojo.</p>
     <h3>Overlays y teclado</h3>
-    <p>Todo se enmarca en <code>OverlayKind</code>: <code>Palette</code> (<span class="pill">Ctrl+P</span>), <code>Help</code>, <code>Login</code> y <code>PluginView</code> (panel con scroll para comandos de plugins). <span class="pill">Enter</span> envía o encola un <em>steer</em> si el agente trabaja; <span class="pill">Alt+Enter</span> inserta salto; <span class="pill">Ctrl+O</span> expande el último bloque; <span class="pill">PgUp/PgDn</span> mueve el transcript; <span class="pill">Esc</span> cierra overlay → aborta turno → limpia la entrada; <span class="pill">Ctrl+C</span> sale en reposo o aborta si está ocupado.</p>
+    <p>Todo se enmarca en <code>OverlayKind</code>: <code>Palette</code> (<span class="pill">Ctrl+P</span>), <code>Help</code>, <code>Login</code>, <code>PluginView</code> (panel con scroll para comandos de plugins) y <code>ModelPicker</code> (<code>/model</code>: lista los modelos del proveedor vía <code>GET /models</code> con sus capacidades de esfuerzo, y permite elegir modelo, esfuerzo y thinking con <span class="pill">↑↓</span> y <span class="pill">←→</span> por sección; los cambios se aplican al siguiente request)</p> <span class="pill">Enter</span> envía o encola un <em>steer</em> si el agente trabaja; <span class="pill">Alt+Enter</span> inserta salto; <span class="pill">Ctrl+O</span> expande el último bloque; <span class="pill">PgUp/PgDn</span> mueve el transcript; <span class="pill">Esc</span> cierra overlay → aborta turno → limpia la entrada; <span class="pill">Ctrl+C</span> sale en reposo o aborta si está ocupado.</p>
     <p>El texto de modelo y de tools se dibuja con <code>text_untrusted</code> (sanitiza escapes ANSI y controles), y se maneja <code>terminal.Event.Paste</code> (pegado entre corchetes de Cmd+V/Ctrl+Shift+V) en <code>/login</code> (enmascarado), paleta y compositor.</p>
   </div>
 </section>
@@ -307,7 +308,7 @@ enum Phase { NeedModel, Streaming, NeedTool, AwaitApproval, Done, Failed }</code
   &quot;model&quot;: &quot;deepseek-v4.1-flash&quot;,
   &quot;base_url&quot;: &quot;https://opencode.ai/zen/go/v1&quot;
 }</code></pre></div>
-    <p>El tema también se fuerza con <code>HEMO_THEME=light</code>. <code>hemo config</code> muestra la ruta y los valores activos. Tema, acento, modelo y base_url se cambian sin recompilar.</p>
+    <p>El tema también se fuerza con <code>HEMO_THEME=light</code>. <code>hemo config</code> muestra la ruta y los valores activos. Tema, acento, modelo, base_url, <code>effort</code> y <code>thinking</code> se cambian sin recompilar; también hay flags <code>--effort</code> y <code>--thinking on|off</code> para <code>run</code> y la TUI. El proveedor recibe <code>reasoning_effort</code> y <code>thinking: {type: enabled|disabled}</code> (OpenAI-compatible).</p>
   </div>
 </section>
 
@@ -353,7 +354,7 @@ enum Phase { NeedModel, Streaming, NeedTool, AwaitApproval, Done, Failed }</code
         <tr><td>Primer frame de la TUI</td><td>~9 ms medido en PTY</td><td>render diferencial de <code>tui</code>; arranque sin red</td></tr>
         <tr><td>Latencia añadida al stream</td><td>~12 ms de coalescing</td><td>deltas agrupados antes de <code>StreamFlush</code>; el parse SSE no bloquea al render</td></tr>
         <tr><td>Transcript</td><td>O(visibles)</td><td><code>VList</code> con alturas medidas y <code>visible_range</code>; sin clonar bloques en el loop visible</td></tr>
-        <tr><td>Tests</td><td>36 headless, sin red</td><td><code>blood test</code>: core, provider, tools, tui con <code>TestApp</code>, plugins, auth y config</td></tr>
+        <tr><td>Tests</td><td>40 headless, sin red</td><td><code>blood test</code>: core, provider, tools, tui con <code>TestApp</code>, plugins, auth y config</td></tr>
       </tbody>
     </table></div>
     <p>El binario incluye el render de la TUI y el cliente HTTP/TLS nativos; el parser SSE usa <code>http.SseParser</code> y el JSON con tipos derivados de <code>std.json</code>.</p>
@@ -365,13 +366,13 @@ enum Phase { NeedModel, Streaming, NeedTool, AwaitApproval, Done, Failed }</code
   <div class="prose">
     <div class="codeblock"><div class="cb-head"><span>sh</span><button class="copy" data-copy="# Toolchain: Blood 0.0.22 (install.sh lo deja en ~/.local/share/hemo/)
 blood check                 # tipos, efectos, capacidades
-blood test                  # 36 tests, sin red
+blood test                  # 40 tests, sin red
 blood build --release hemo.cli.main -o target/hemo
 ./target/hemo               # TUI
 ./target/hemo run -p &quot;…&quot;    # headless
 ./target/hemo build         # se reconstruye a sí mismo">copiar</button></div><pre><code># Toolchain: Blood 0.0.22 (install.sh lo deja en ~/.local/share/hemo/)
 blood check                 # tipos, efectos, capacidades
-blood test                  # 36 tests, sin red
+blood test                  # 40 tests, sin red
 blood build --release hemo.cli.main -o target/hemo
 ./target/hemo               # TUI
 ./target/hemo run -p &quot;…&quot;    # headless

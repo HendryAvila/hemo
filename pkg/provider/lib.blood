@@ -45,6 +45,11 @@ struct StreamOptions {
 }
 
 @derive(std.Json)
+struct ThinkingOpt {
+    @std.Json(rename: "type") kind: str,
+}
+
+@derive(std.Json)
 struct ChatBody {
     model: str,
     messages: Vec<WireMessage>,
@@ -52,6 +57,8 @@ struct ChatBody {
     stream_options: StreamOptions,
     @std.Json(omit_empty: true) tools: Vec<WireTool> = [],
     @std.Json(omit_empty: true) tool_choice: Option<str> = Option.None,
+    @std.Json(omit_empty: true) reasoning_effort: Option<str> = Option.None,
+    @std.Json(omit_empty: true) thinking: Option<ThinkingOpt> = Option.None,
 }
 
 @derive(std.Json, std.Default)
@@ -191,6 +198,120 @@ pub fn verify_key(base_url: str, api_key: str, session_id: str, allow_local: boo
     res
 }
 
+@derive(std.Show)
+pub struct ModelList {
+    pub ok: bool,
+    pub status: u16,
+    pub message: str,
+    pub text: str,
+}
+
+fn value_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let got: Option<std.json.Value> = try {
+        Option.Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    got
+}
+
+/// Parse the OpenAI-compatible `/models` payload into one line per chat model:
+/// `id|name|effort1,effort2|toggle(0/1)` (only models with a chat-completions API).
+pub fn parse_models(body: str) -> str {
+    let root: std.json.Value = try {
+        std.json.Value.parse(body)?
+    } catch {
+        std.json.Bad { .. } => return "".clone()
+    }
+    let arr = match value_field(root, "data") {
+        .None => return "".clone(),
+        .Some(v) => v,
+    }
+    let out = ""
+    for i in 0..arr.len() {
+        let item: Option<std.json.Value> = try {
+            Option.Some(arr.at(i)?)
+        } catch {
+            std.NotFound { .. } => Option.None
+        }
+        if item is .Some(m) {
+            let id = match value_field(m, "id") {
+                .Some(v) => v.as_str() ?? "",
+                .None => "",
+            }
+            let chat: bool = match value_field(m, "api") {
+                .None => true,
+                .Some(api) => value_field(api, "chat-completions") is .Some(_),
+            }
+            if id.len() > 0u64 && chat {
+                let name = match value_field(m, "name") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => "",
+                }
+                let efforts = ""
+                let toggle = false
+                if value_field(m, "capabilities") is .Some(caps) {
+                    if value_field(caps, "reasoning") is .Some(rs) {
+                        toggle = if value_field(rs, "toggle") is .Some(t) { t.as_bool() ?? false } else { false }
+                        if value_field(rs, "effort") is .Some(es) {
+                            for j in 0..es.len() {
+                                let e_opt: Option<std.json.Value> = try {
+                                    Option.Some(es.at(j)?)
+                                } catch {
+                                    std.NotFound { .. } => Option.None
+                                }
+                                if e_opt is .Some(ev) {
+                                    if ev.as_str() is .Some(s) {
+                                        if efforts.len() > 0u64 {
+                                            efforts.push(",")
+                                        }
+                                        efforts.push(s.clone())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let nm = if name.len() > 0u64 { name.replace("|", "/") } else { id.replace("|", "/") }
+                out.push("${id}|${nm}|${efforts}|${if toggle { "1" } else { "0" }}\n")
+            }
+        }
+    }
+    out.trim_end().clone()
+}
+
+/// List available models with `GET {base_url}/models` (capabilities included when the provider reports them).
+pub fn list_models(base_url: str, api_key: str, session_id: str, allow_local: bool) -> ModelList
+    needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let tok = cancel.token()
+    let cfg = http.StreamConfig { allow_http: allow_local, allow_private_ips: allow_local }
+    let res: ModelList = try {
+        let base = http.ClientRequest.get(models_url(base_url))
+            .with_header("Accept", "application/json")?
+            .with_header("User-Agent", "hemo/0.8.0")?
+            .with_bearer(api_key)?
+        let req = if base_url.contains("opencode.ai/") {
+            base.with_header("x-opencode-session", session_id)?
+        } else {
+            base
+        }
+        let stream = http.HttpStream.open_with_cancel(req, cfg, tok)?
+        let status = stream.status()
+        let body = stream.read_all_text() ?? ""
+        http.HttpStream.close(move stream)
+        if status >= 200u16 && status < 300u16 {
+            ModelList { ok: true, status: status, message: "".clone(), text: parse_models(body.clone()) }
+        } else {
+            ModelList { ok: false, status: status, message: "el proveedor respondió HTTP ${status}".clone(), text: "".clone() }
+        }
+    } catch {
+        err => ModelList { ok: false, status: 0u16, message: "no se pudieron listar los modelos (red/URL)".clone(), text: "".clone() },
+    }
+    res
+}
+
 fn clip_text(s: str, max: u64) -> str {
     if s.len() <= max {
         s.clone()
@@ -229,6 +350,8 @@ pub fn open_stream(
     messages: Vec<hemo.core.Message>,
     tools: Vec<hemo.core.ToolSpec>,
     allow_local: bool,
+    effort: str,
+    thinking: str,
     cancel: std.tasks.CancelToken,
 ) -> ChatStream
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
@@ -266,6 +389,18 @@ pub fn open_stream(
         }
     }
     let has_tools = wire_tools.len() > 0
+    let effort_opt: Option<str> = if effort.len() > 0u64 && effort != "auto" {
+        Option.Some(effort.clone())
+    } else {
+        Option.None
+    }
+    let thinking_opt: Option<ThinkingOpt> = if thinking == "off" {
+        Option.Some(ThinkingOpt { kind: "disabled".clone() })
+    } else if thinking == "on" {
+        Option.Some(ThinkingOpt { kind: "enabled".clone() })
+    } else {
+        Option.None
+    }
     let body = ChatBody {
         model: model.clone(),
         messages: wire,
@@ -273,6 +408,8 @@ pub fn open_stream(
         stream_options: StreamOptions { include_usage: true },
         tools: wire_tools,
         tool_choice: if has_tools { Option.Some("auto".clone()) } else { Option.None },
+        reasoning_effort: effort_opt,
+        thinking: thinking_opt,
     }
     let base = http.ClientRequest.post(endpoint(base_url))
         .with_header("Content-Type", "application/json")?
@@ -407,11 +544,15 @@ test "request body omits tool fields when there are no tools" {
         stream_options: StreamOptions { include_usage: true },
         tools: [],
         tool_choice: Option.None,
+        reasoning_effort: Option.None,
+        thinking: Option.None,
     }
     let text = std.json.encode<ChatBody>(body)
     assert text.contains("\"stream\":true")
     assert !text.contains("\"tools\"")
     assert !text.contains("\"tool_choice\"")
+    assert !text.contains("\"reasoning_effort\"")
+    assert !text.contains("\"thinking\"")
 }
 
 test "request body includes tools and tool_choice when tools are present" {
@@ -426,8 +567,21 @@ test "request body includes tools and tool_choice when tools are present" {
             function: WireFunction { name: "read".clone(), description: "lee".clone(), parameters: schema },
         }],
         tool_choice: Option.Some("auto".clone()),
+        reasoning_effort: Option.Some("high".clone()),
+        thinking: Option.Some(ThinkingOpt { kind: "enabled".clone() }),
     }
     let text = std.json.encode<ChatBody>(body)
     assert text.contains("\"tools\":[{\"type\":\"function\"")
     assert text.contains("\"tool_choice\":\"auto\"")
+    assert text.contains("\"reasoning_effort\":\"high\"")
+    assert text.contains("\"thinking\":{\"type\":\"enabled\"}")
+}
+
+test "parse_models keeps chat models with efforts and toggle" {
+    let body = "{\"data\":[{\"id\":\"a\",\"name\":\"A\",\"api\":{\"chat-completions\":{}},\"capabilities\":{\"reasoning\":{\"supported\":true,\"toggle\":true,\"effort\":[\"low\",\"max\"]}}},{\"id\":\"b\",\"name\":\"B\",\"api\":{\"responses\":{}}},{\"id\":\"c\"}]}"
+    let txt = parse_models(body)
+    let lines = std.text.lines(txt.clone())
+    assert lines.len() == 2
+    assert lines[0] == "a|A|low,max|1"
+    assert lines[1] == "c|c||0"
 }

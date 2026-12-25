@@ -65,6 +65,12 @@ fn draw_bar(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
         v.row(gap: 2u8) { v =>
             v.text("hemo", foreground: pal.accent, bold: true)
             v.text_untrusted(s.model, foreground: pal.quiet)
+            if s.effort.len() > 0u64 {
+                v.text(s.effort.clone(), foreground: pal.faint)
+            }
+            if !s.thinking {
+                v.text("sin thinking", foreground: pal.faint)
+            }
             v.text(s.session_short, foreground: pal.faint)
         }
         v.row(gap: 2u8) { v =>
@@ -195,20 +201,21 @@ fn draw_block(mut v: tui.View<Msg>, s: AppState, idx: u64, pal: Palette) {
             }
             .Assistant => draw_assistant(mut v, s, idx, pal, h),
             .Reasoning => {
-                if s.blocks[idx].expanded {
-                    v.col_keyed("r", width: .Fill, height: .fixed(h), gap: 0u8) { mut v =>
-                        v.text("▾ razonamiento", foreground: pal.faint, italic: true)
-                        v.col_keyed("rt", width: .Fill, border: .LeftThin, border_color: pal.border,
-                            padding: tui.Insets { left: 1u8 }) { mut v =>
-                            v.text_untrusted(s.blocks[idx].text, foreground: pal.faint, italic: true, wrap: true, width: .Fill)
+                let spin = tui.kit.spinner_glyph((v.now() / 110_000_000u64) % 8u64)
+                v.col_keyed("r", width: .Fill, height: .fixed(h), gap: 0u8) { mut v =>
+                    if s.blocks[idx].streaming {
+                        v.row(gap: 1u8) { v =>
+                            v.text(spin, foreground: pal.accent)
+                            v.text("pensando…", foreground: pal.quiet, italic: true)
                         }
-                        v.spacer(.Fill, .fixed(1u16))
+                    } else {
+                        v.text("✦ razonamiento", foreground: pal.faint, italic: true)
                     }
-                } else {
-                    v.col_keyed("r", width: .Fill, height: .fixed(h)) { mut v =>
-                        v.text_with_suffix("▸ razonamiento", " · ${s.blocks[idx].text.len()}c", foreground: pal.faint, dim: true)
-                        v.spacer(.Fill, .fixed(1u16))
+                    v.col_keyed("rt", width: .Fill, border: .LeftThin, border_color: pal.border,
+                        padding: tui.Insets { left: 1u8 }) { mut v =>
+                        v.text_untrusted(s.blocks[idx].text, foreground: pal.faint, italic: true, wrap: true, width: .Fill)
                     }
+                    v.spacer(.Fill, .fixed(1u16))
                 }
             }
             .Tool => {
@@ -333,6 +340,69 @@ fn draw_overlays(mut v: tui.View<Msg>, s: AppState, pal: Palette) {
                 v.text("(sin salida)", foreground: pal.faint)
             }
             v.text("PgUp/PgDn scroll · Esc cerrar · ${total} líneas", foreground: pal.faint)
+        }
+    }
+    if s.overlay is .ModelPicker {
+        let cols = v.width().to_u64()
+        let rows = v.height().to_u64()
+        let bw = if cols > 86u64 { 86u64 } else if cols > 20u64 { cols - 6u64 } else { 14u64 }
+        let max_bh = if rows > 38u64 { 38u64 } else if rows > 12u64 { rows - 4u64 } else { 8u64 }
+        let inner_cap = if max_bh > 4u64 { max_bh - 4u64 } else { 1u64 }
+        let items = picker_items(s)
+        let total = items.len()
+        let sel = s.picker_sel
+        let note_rows: u64 = if s.models_loading || s.models_error.len() > 0u64 { 1u64 } else { 0u64 }
+        let list_budget = if inner_cap > 2u64 + note_rows { inner_cap - 2u64 - note_rows } else { 1u64 }
+        let first = if sel >= list_budget { sel - list_budget + 1u64 } else { 0u64 }
+        let shown = if total > first { total - first } else { 0u64 }
+        let n = if shown > list_budget { list_budget } else { shown }
+        let bh = n + note_rows + 6u64
+        let bh_c = if bh > max_bh { max_bh } else { bh }
+        let spin = tui.kit.spinner_glyph((v.now() / 110_000_000u64) % 8u64)
+        v.overlay("modelpick", width: .fixed(bw.to_u16()), height: .fixed(bh_c.to_u16()), background: pal.panel,
+            border: .Rounded, border_color: pal.border, padding: .all(1u8), gap: 0u8, align: .Start, justify: .Center) { v =>
+            v.text("Modelo · esfuerzo · thinking", foreground: pal.accent, bold: true)
+            if s.models_loading {
+                v.row(gap: 1u8) { v =>
+                    v.text(spin, foreground: pal.accent)
+                    v.text("cargando modelos del proveedor…", foreground: pal.quiet)
+                }
+            } else if s.models_error.len() > 0u64 {
+                v.text("✗ ${s.models_error}", foreground: pal.err)
+            } else {
+                for j in 0..n {
+                    let idx = first + j
+                    if items.get_cloned(idx) is .Some(it) {
+                        v.indexed(j) { mut v =>
+                            if it.kind == 0u8 {
+                                v.row_keyed("ph", width: .Fill, gap: 1u8, padding: tui.Insets.xy(1u8, 0u8)) { v =>
+                                    v.text(it.text.clone(), foreground: pal.faint, bold: true)
+                                }
+                            } else if it.kind == 9u8 {
+                                v.row_keyed("pd", width: .Fill, padding: tui.Insets.xy(1u8, 0u8)) { v =>
+                                    v.text(it.text.clone(), foreground: pal.faint, italic: true)
+                                }
+                            } else if idx == sel {
+                                v.row_keyed("ps", width: .Fill, gap: 1u8, background: pal.sel, padding: tui.Insets.xy(1u8, 0u8)) { v =>
+                                    v.text("›", foreground: pal.accent, bold: true)
+                                    v.text(it.text.clone(), foreground: pal.accent, bold: true)
+                                    v.text(it.hint.clone(), foreground: pal.quiet)
+                                    v.text(if it.current { "●".clone() } else { "".clone() }, foreground: pal.accent)
+                                }
+                            } else {
+                                v.row_keyed("pr", width: .Fill, gap: 1u8, padding: tui.Insets.xy(1u8, 0u8)) { v =>
+                                    v.text(" ", foreground: pal.faint)
+                                    v.text(it.text.clone(), foreground: if it.current { pal.text } else { pal.quiet })
+                                    v.text(it.hint.clone(), foreground: pal.faint)
+                                    v.text(if it.current { "●".clone() } else { "".clone() }, foreground: pal.accent)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let pos = if total > n { " · ${first + 1u64}–${first + n} de ${total}" } else { "".clone() }
+            v.text("↑↓ mover · ←→ sección · Enter elegir · r recargar · Esc cerrar${pos}", foreground: pal.faint)
         }
     }
     if s.overlay is .Palette {

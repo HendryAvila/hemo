@@ -6,6 +6,8 @@ pub struct ConfigFile {
     pub accent: Option<str>,
     pub model: Option<str>,
     pub base_url: Option<str>,
+    pub effort: Option<str>,
+    pub thinking: Option<str>,
 }
 
 pub fn config_path() -> str needs { std.sys.Env } {
@@ -68,10 +70,12 @@ pub fn cmd_config() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             let accent = opt_field(c.accent.clone())
             let model = opt_field(c.model.clone())
             let base = opt_field(c.base_url.clone())
-            emit("config:    ${path}\ntheme:     ${theme}\naccent:    ${accent}\nmodel:     ${model}\nbase_url:  ${base}\n")
+            let effort = opt_field(c.effort.clone())
+            let thinking = opt_field(c.thinking.clone())
+            emit("config:    ${path}\ntheme:     ${theme}\naccent:    ${accent}\nmodel:     ${model}\nbase_url:  ${base}\neffort:    ${effort}\nthinking:  ${thinking}\n")
         }
         .None => {
-            emit("config:    ${path} (no existe; es opcional)\nplantilla:\n{\"theme\":\"dark\",\"accent\":\"#e06c65\",\"model\":\"deepseek-v4.1-flash\"}\n")
+            emit("config:    ${path} (no existe; es opcional)\nplantilla:\n{\"theme\":\"dark\",\"accent\":\"#e06c65\",\"model\":\"deepseek-v4.1-flash\",\"effort\":\"high\",\"thinking\":\"on\"}\n")
         }
     }
     0u8

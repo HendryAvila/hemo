@@ -329,7 +329,7 @@ pub fn LoopState.next_action(mut s: LoopState, registry: ToolRegistry) -> StepAc
     loop {
         match s.phase {
             .NeedModel => {
-                if s.turn >= s.max_turns {
+                if s.max_turns > 0u32 && s.turn >= s.max_turns {
                     s.phase = .Done
                     s.reason = .TurnLimit
                     continue
@@ -612,4 +612,33 @@ test "submit restarts a finished loop for the next user request" {
     let a4 = st.next_action(registry)
     assert a4 is .CallModel { turn: t2 } && t2 == 1
     assert st.session.messages.len() == 3
+}
+
+test "max_turns 0 means no turn limit" {
+    let sess = Session.new("s1", "opencode", "m")
+    let registry = ToolRegistry.new()
+    registry.register(ToolSpec { name: "read", description: "r", parameters_json: "{}", replay: .Safe })
+    let st = LoopState.new(sess, 0u32, .Ask)
+    st.session.push_user("trabaja")
+    for k in 0..20u32 {
+        let a = st.next_action(registry)
+        assert a is .CallModel { .. }
+        if k < 19u32 {
+            st.feed_model_event(ModelEvent.ToolCallDelta { index: 0, id: "c${k}", name: "read", args_chunk: "{}" })
+            st.feed_model_event(ModelEvent.Finish(FinishReason.ToolCalls))
+            st.feed_model_end()
+            match st.next_action(registry) {
+                .RunTool { call, .. } => st.feed_tool_result(call.id.clone(), ToolCallResult { output: "ok", is_error: false }),
+                _ => fail std.NotFound {},
+            }
+        } else {
+            st.feed_model_event(ModelEvent.TextDelta("listo"))
+            st.feed_model_end()
+            match st.next_action(registry) {
+                .Done { .. } => (),
+                _ => fail std.NotFound {},
+            }
+        }
+    }
+    assert st.turn == 20u32
 }

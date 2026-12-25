@@ -9,6 +9,9 @@ pub struct TuiOpts {
     pub base_url_set: bool,
     pub mode: u8,
     pub max_turns: u32,
+    pub effort: str,
+    pub effort_set: bool,
+    pub thinking: str,
     pub ok: bool,
 }
 
@@ -20,6 +23,9 @@ pub fn parse_tui_opts(args: Vec<str>) -> TuiOpts {
         base_url_set: false,
         mode: 0u8,
         max_turns: DEFAULT_MAX_TURNS,
+        effort: "",
+        effort_set: false,
+        thinking: "",
         ok: true,
     }
     let i: u64 = 1u64
@@ -58,11 +64,36 @@ pub fn parse_tui_opts(args: Vec<str>) -> TuiOpts {
             match next_val(args, idx) {
                 .Some(v) => {
                     let parsed = try { std.num.parse_u64(v)? } catch { err => 0 }
-                    if parsed == 0u64 {
-                        o.ok = false
-                    }
                     o.max_turns = parsed.to_u32()
                     idx += 2u64
+                }
+                .None => {
+                    o.ok = false
+                    idx = args.len()
+                }
+            }
+        } else if a == "--effort" {
+            match next_val(args, idx) {
+                .Some(v) => {
+                    o.effort = v
+                    o.effort_set = true
+                    idx += 2u64
+                }
+                .None => {
+                    o.ok = false
+                    idx = args.len()
+                }
+            }
+        } else if a == "--thinking" {
+            match next_val(args, idx) {
+                .Some(v) => {
+                    if v == "on" || v == "off" {
+                        o.thinking = v
+                        idx += 2u64
+                    } else {
+                        o.ok = false
+                        idx = args.len()
+                    }
                 }
                 .None => {
                     o.ok = false
@@ -207,15 +238,18 @@ fn tui_stream_turn(
     key: str,
     model: str,
     allow_local: bool,
+    effort: str,
+    thinking: bool,
 ) -> u8
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, terminal.TermWakeSys } {
     let cancel = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cancel)
     let tok = cancel.token()
+    let think_mode = if thinking { "on".clone() } else { "off".clone() }
     let cs = try {
         hemo.provider.open_stream(
             base_url.clone(), key.clone(), st.session.id.clone(), model.clone(),
-            st.session.messages.clone(), registry.specs.clone(), allow_local, tok,
+            st.session.messages.clone(), registry.specs.clone(), allow_local, effort.clone(), think_mode, tok,
         )?
     } catch {
         err => {
@@ -296,6 +330,10 @@ fn tui_stream_turn(
                         .Submit { .. } => (),
                         .SetAuth { .. } => (),
                         .Logout => (),
+                        .SetModel { .. } => (),
+                        .SetEffort { .. } => (),
+                        .SetThinking { .. } => (),
+                        .ListModels => (),
                     }
                     .Err(_) => draining = false,
                 }
@@ -327,6 +365,8 @@ fn tui_run_turn(
     cwd: str,
     env: Vec<str>,
     allow_local: bool,
+    effort: str,
+    thinking: bool,
 ) -> u8
     needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Fs, std.sys.Process, terminal.TermWakeSys } {
     loop {
@@ -334,7 +374,7 @@ fn tui_run_turn(
         match action {
             .CallModel { turn: _ } => {
                 tui_emit(ui_ch, waker, hemo.tui.Msg.TurnStarted { turn: st.turn })
-                let code = tui_stream_turn(mut st, registry, cmd_ch, ui_ch, waker, base_url, key, model, allow_local)
+                let code = tui_stream_turn(mut st, registry, cmd_ch, ui_ch, waker, base_url, key, model, allow_local, effort.clone(), thinking)
                 if code == 1u8 || code == 2u8 {
                     return code
                 }
@@ -421,6 +461,8 @@ fn tui_worker(
     max_turns: u32,
     mode: hemo.core.PermissionMode,
     allow_local: bool,
+    effort: str,
+    thinking: bool,
     cwd: str,
     env: Vec<str>,
     auth_dir: str,
@@ -447,13 +489,15 @@ fn tui_worker(
     let cur_key = key.clone()
     let cur_model = model.clone()
     let cur_allow = allow_local
+    let cur_effort = effort.clone()
+    let cur_thinking = thinking
     let alive = true
     while alive {
         let cmd = std.sync.Channel.recv(cmd_ch) ?? hemo.tui.WorkerCmd.Shutdown
         match cmd {
             .Submit { text } => {
                 st.submit(text)
-                let _ = tui_run_turn(mut st, registry, pregs, cmd_ch, ui_ch, waker, cur_base.clone(), cur_key.clone(), cur_model.clone(), cwd.clone(), env.clone(), cur_allow)
+                let _ = tui_run_turn(mut st, registry, pregs, cmd_ch, ui_ch, waker, cur_base.clone(), cur_key.clone(), cur_model.clone(), cwd.clone(), env.clone(), cur_allow, cur_effort.clone(), cur_thinking)
             }
             .Steer { text } => st.steer(text),
             .Approval { .. } => (),
@@ -496,12 +540,25 @@ fn tui_worker(
                 }
             }
             .Abort => (),
+            .SetModel { model: m } => {
+                cur_model = m
+            }
+            .SetEffort { effort: e } => {
+                cur_effort = e
+            }
+            .SetThinking { enabled } => {
+                cur_thinking = enabled
+            }
+            .ListModels => {
+                let r = hemo.provider.list_models(cur_base.clone(), cur_key.clone(), st.session.id.clone(), cur_allow)
+                tui_emit(ui_ch, waker, hemo.tui.Msg.ModelsLoaded { ok: r.ok, data: r.text, message: r.message })
+            }
             .Shutdown => alive = false,
         }
     }
 }
 
-pub fn run_tui(model: str, model_set: bool, base_url: str, base_url_set: bool, mode: hemo.core.PermissionMode, max_turns: u32) -> u8
+pub fn run_tui(model: str, model_set: bool, base_url: str, base_url_set: bool, mode: hemo.core.PermissionMode, max_turns: u32, effort: str, effort_set: bool, thinking: str) -> u8
     needs { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup, http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let cfg = load_config()
     let cfg_theme = opt_field(match cfg { .Some(c) => c.theme.clone(), .None => Option.None })
@@ -511,6 +568,10 @@ pub fn run_tui(model: str, model_set: bool, base_url: str, base_url_set: bool, m
     let env_theme = std.sys.Env.var("HEMO_THEME") ?? ""
     let light = if env_theme.len() > 0u64 { env_theme == "light" } else { cfg_theme == "light" }
     let eff_model = if model_set { model.clone() } else if cfg_model.len() > 0u64 { cfg_model } else if model.len() > 0u64 { model.clone() } else { DEFAULT_MODEL.clone() }
+    let cfg_effort = opt_field(match cfg { .Some(c) => c.effort.clone(), .None => Option.None })
+    let cfg_thinking = opt_field(match cfg { .Some(c) => c.thinking.clone(), .None => Option.None })
+    let eff_effort = if effort_set { effort.clone() } else if cfg_effort.len() > 0u64 { cfg_effort } else { "".clone() }
+    let eff_thinking = if thinking == "on" { true } else if thinking == "off" { false } else if cfg_thinking == "off" { false } else { true }
     let explicit = if base_url_set {
         base_url.clone()
     } else if cfg_base.len() > 0u64 {
@@ -538,6 +599,7 @@ pub fn run_tui(model: str, model_set: bool, base_url: str, base_url_set: bool, m
     let config = tui.RunConfig { title: "hemo".clone(), tick_ms: 120u64 }
     let state = hemo.tui.AppState.new(eff_model.clone(), "…".clone(), hemo.tui.mode_to_u8(mode), light)
     state.set_auth(has_auth, mask_key(eff_key.clone()))
+    state.set_gen(eff_effort.clone(), eff_thinking)
     if parse_hex_color(cfg_accent.clone()) is .Some(hx) {
         state.set_accent(hx)
     }
@@ -551,7 +613,7 @@ pub fn run_tui(model: str, model_set: bool, base_url: str, base_url_set: bool, m
     let rt = tui.Runtime.new<hemo.tui.Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
     let code = scope {
         let task = fork {
-            tui_worker(cmd_ch, ui_ch, waker, eff_base.clone(), eff_key.clone(), eff_model.clone(), max_turns, mode, allow_local, cwd.clone(), env.clone(), adir.clone(), apath.clone(), sys_prompt.clone(), pd.clone())
+            tui_worker(cmd_ch, ui_ch, waker, eff_base.clone(), eff_key.clone(), eff_model.clone(), max_turns, mode, allow_local, eff_effort.clone(), eff_thinking, cwd.clone(), env.clone(), adir.clone(), apath.clone(), sys_prompt.clone(), pd.clone())
         }
         let rc = tui.run(
             mut rt, mut state, config, wch, ui_ch,

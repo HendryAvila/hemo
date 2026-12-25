@@ -1,9 +1,9 @@
 namespace hemo.cli
 
-const VERSION: str = "0.7.0"
+const VERSION: str = "0.8.0"
 const DEFAULT_BASE_URL: str = "https://opencode.ai/zen/go/v1"
 const DEFAULT_MODEL: str = "deepseek-v4.1-flash"
-const DEFAULT_MAX_TURNS: u32 = 16
+const DEFAULT_MAX_TURNS: u32 = 0
 const DEFAULT_SYSTEM: str = "Eres hemo, un agente de terminal mínimo y rápido. Responde con precisión, en el idioma del usuario y sin relleno. Usa las herramientas disponibles cuando aporten datos reales; no inventes contenido de archivos."
 
 @derive(std.Show, Copy, Eq)
@@ -12,7 +12,7 @@ pub struct Exit {
 }
 
 fn usage() -> str {
-    "hemo 0.7.0 — harness agéntico mínimo\nuso:\n  hemo                       abre la TUI\n  hemo login                 conecta tu cuenta de OpenCode Go (guarda ~/.config/hemo/auth.json)\n  hemo logout                borra la credencial guardada\n  hemo auth status           muestra la fuente de la credencial (env | archivo | ninguna)\n  hemo tui [opciones]        TUI con --model, --base-url, --max-turns, --autonomous, --read-only\n  hemo build [--src DIR] [--out PATH] [--fast]   reconstruye hemo (check+tests+build, backup .prev)\n  hemo config                muestra ~/.config/hemo/config.json (tema, acento, modelo, base_url)\n  hemo run -p \"<prompt>\"     modo headless (--format text|jsonl)\n  hemo --version | --help\nopciones:\n  --model M            modelo (def. deepseek-v4.1-flash)\n  --format text|jsonl  salida de run (def. text)\n  --base-url URL       endpoint OpenAI-compatible (def. OpenCode Go)\n  --max-turns N        vueltas máximas del loop (def. 16)\n  --autonomous         modo autónomo: todo aprobado sin preguntar (control total)\n  --read-only          solo herramientas de lectura\n  HEMO_THEME=light     tema claro en la TUI\nherramientas: read, write, edit, bash\ncredencial: --base-url > OPENCODE_GO_API_KEY > ~/.config/hemo/auth.json\n"
+    "hemo 0.8.0 — harness agéntico mínimo\nuso:\n  hemo                       abre la TUI\n  hemo login                 conecta tu cuenta de OpenCode Go (guarda ~/.config/hemo/auth.json)\n  hemo logout                borra la credencial guardada\n  hemo auth status           muestra la fuente de la credencial (env | archivo | ninguna)\n  hemo tui [opciones]        TUI con --model, --base-url, --max-turns, --autonomous, --read-only\n  hemo build [--src DIR] [--out PATH] [--fast]   reconstruye hemo (check+tests+build, backup .prev)\n  hemo config                muestra ~/.config/hemo/config.json (tema, acento, modelo, effort, thinking)\n  hemo run -p \"<prompt>\"     modo headless (--format text|jsonl)\n  hemo --version | --help\nopciones:\n  --model M            modelo (def. deepseek-v4.1-flash)\n  --format text|jsonl  salida de run (def. text)\n  --base-url URL       endpoint OpenAI-compatible (def. OpenCode Go)\n  --max-turns N        vueltas máximas del loop (def. 0 = sin límite)\n  --effort E           esfuerzo de razonamiento: low|medium|high|xhigh|max\n  --thinking on|off    razonamiento del modelo (def. on)\n  --autonomous         modo autónomo: todo aprobado sin preguntar (control total)\n  --read-only          solo herramientas de lectura\n  HEMO_THEME=light     tema claro en la TUI\nherramientas: read, write, edit, bash\ncredencial: --base-url > OPENCODE_GO_API_KEY > ~/.config/hemo/auth.json\n"
 }
 
 fn die(code: u8) needs { std.os.Libc } {
@@ -98,6 +98,8 @@ fn run_prompt(args: Vec<str>) -> u8
     let base_url = DEFAULT_BASE_URL.clone()
     let base_url_set = false
     let max_turns: u32 = DEFAULT_MAX_TURNS
+    let effort: str = ""
+    let thinking = true
     let mode = hemo.core.PermissionMode.Ask
     let i: u64 = 1
     while i < args.len() {
@@ -158,8 +160,31 @@ fn run_prompt(args: Vec<str>) -> u8
                 .Some(v) => {
                     let parsed = try { std.num.parse_u64(v)? } catch { err => 0 }
                     max_turns = parsed.to_u32()
-                    if parsed == 0 {
-                        std.sys.Stdio.eprintln("hemo: --max-turns necesita un entero > 0")
+                    i += 2
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --max-turns")
+                    return 2
+                }
+            }
+        } else if a == "--effort" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    effort = v
+                    i += 2
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("hemo: falta el valor de --effort")
+                    return 2
+                }
+            }
+        } else if a == "--thinking" {
+            match next_val(args, i) {
+                .Some(v) => {
+                    if v == "on" || v == "off" {
+                        thinking = v == "on"
+                    } else {
+                        std.sys.Stdio.eprintln("hemo: --thinking espera on u off")
                         return 2
                     }
                     i += 2
@@ -192,8 +217,16 @@ fn run_prompt(args: Vec<str>) -> u8
     let cfgc = load_config()
     let cfg_model = opt_field(match cfgc { .Some(c) => c.model.clone(), .None => Option.None })
     let cfg_base = opt_field(match cfgc { .Some(c) => c.base_url.clone(), .None => Option.None })
+    let cfg_effort = opt_field(match cfgc { .Some(c) => c.effort.clone(), .None => Option.None })
+    let cfg_thinking = opt_field(match cfgc { .Some(c) => c.thinking.clone(), .None => Option.None })
     if !model_set && cfg_model.len() > 0u64 {
         model = cfg_model
+    }
+    if effort == "" && cfg_effort.len() > 0u64 {
+        effort = cfg_effort
+    }
+    if cfg_thinking == "off" {
+        thinking = false
     }
     let explicit = if base_url_set {
         base_url.clone()
@@ -239,9 +272,10 @@ fn run_prompt(args: Vec<str>) -> u8
         let action = st.next_action(registry)
         match action {
             .CallModel { turn } => {
+                let think_mode = if thinking { "on".clone() } else { "off".clone() }
                 let cs = hemo.provider.open_stream(
                     base_url.clone(), key.clone(), st.session.id.clone(), model.clone(),
-                    st.session.messages.clone(), registry.specs.clone(), allow_local, tok,
+                    st.session.messages.clone(), registry.specs.clone(), allow_local, effort.clone(), think_mode, tok,
                 )?
                 let status = cs.status()
                 if status != 200 {
@@ -431,7 +465,7 @@ pub fn main() fails { std.sys.IoError, http.ClientError, http.InvalidHeader, std
         let args = std.os.args()
         if args.len() == 0 {
             let o = parse_tui_opts(args)
-            let code = run_tui(o.model, o.model_set, o.base_url, o.base_url_set, hemo.tui.mode_from_u8(o.mode), o.max_turns)
+            let code = run_tui(o.model, o.model_set, o.base_url, o.base_url_set, hemo.tui.mode_from_u8(o.mode), o.max_turns, o.effort, o.effort_set, o.thinking)
             if code != 0u8 {
                 die(code)
             }
@@ -484,7 +518,7 @@ pub fn main() fails { std.sys.IoError, http.ClientError, http.InvalidHeader, std
                 out(usage())?
                 die(2u8)
             }
-            let code = run_tui(o.model, o.model_set, o.base_url, o.base_url_set, hemo.tui.mode_from_u8(o.mode), o.max_turns)
+            let code = run_tui(o.model, o.model_set, o.base_url, o.base_url_set, hemo.tui.mode_from_u8(o.mode), o.max_turns, o.effort, o.effort_set, o.thinking)
             if code != 0u8 {
                 die(code)
             }
